@@ -167,10 +167,10 @@ index 15b79d1..7bafb6e 100644
  			}
  			for _, st := range p.List() {
 diff --git a/internal/server/handler.go b/internal/server/handler.go
-index 59faa63..5de8d59 100644
+index 56a1168..0de2aed 100644
 --- a/internal/server/handler.go
 +++ b/internal/server/handler.go
-@@ -619,9 +619,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+@@ -726,9 +726,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
  	// 降级裁决：append 在降级期退化为 replace（Rewrite(Degraded)）——append 带
  	// 指纹原文重试是确定性再撞墙，replace 是一次性最小抢救（issue #129 设计 §4）。
  	degradedApplied := false
@@ -180,7 +180,7 @@ index 59faa63..5de8d59 100644
  	if h.cfg.PromptMode == "custom" && h.cfg.PromptText != "" {
  		body = prompt.Rewrite(body, h.cfg.PromptText)
  	} else if h.cfg.PromptMode == "append" && h.cfg.PromptText != "" && !h.degrade.Active() {
-@@ -805,26 +802,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+@@ -954,26 +951,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
  				kind = upstream.Classify(status, string(respBody))
  				uerr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody)}
  			}
@@ -211,7 +211,7 @@ index 59faa63..5de8d59 100644
  				return
  			}
  			// 内容拦截误报（passthrough/append 模式首遇）：判定为 system 指纹误报，
-@@ -1137,8 +1119,6 @@ func rotateBackoff(i int, ctx context.Context) bool {
+@@ -1305,8 +1287,6 @@ func rotateBackoff(i int, ctx context.Context) bool {
  //     达到 breakerThreshold 触发熔断（指数退避）。
  //   - ErrModelBlocked → BlockModelBackoff：(账号, 模型) 11102 负缓存避让（复用 modelCooldowns
  //     机制，Until=指数退避 TTL，选号侧 healthyForModel 避开，切模型即可用）。
@@ -220,7 +220,7 @@ index 59faa63..5de8d59 100644
  //   - 其他（default：ErrClient/ErrNone）→ 只换号不罚（防雪崩），不喂熔断；ErrClient
  //     额外喂连败计数（NoteFailures，issue #114）：未知 4xx 连败 N 次临时出池——
  //     「不知道原因的兜底」，与冷却「知道原因的惩罚」并存取更长者不叠加（health
-@@ -1273,6 +1253,9 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
+@@ -1457,6 +1437,9 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
  		// 内容策略拦截：内容问题非账号问题，不罚账号（无冷却/熔断/NoteError）。
  		// passthrough 首遇由 chatCompletions 内降级重试处理；最终仍拦则回 400
  		// content_blocked（防火墙文案），不再轮转、不暴露账号/冷却/错误码。
@@ -262,14 +262,10 @@ index 43fb550..abd71c6 100644
  	}
  }
 diff --git a/internal/upstream/client.go b/internal/upstream/client.go
-index 1455e34..9fb7f1d 100644
+index 65fd56c..eb97538 100644
 --- a/internal/upstream/client.go
 +++ b/internal/upstream/client.go
-@@ -58,14 +58,17 @@ const (
- 	// 一次误判就是永久杀号。故单列一类，由 handler 走「连续 N 次才禁用」的计数
- 	// 路径（与 12153 的 NoteSessionDead 同口径、共用计数器）。
- 	ErrAuthRejected
- 	// ErrUpstreamQueue 上游「排队等待」（429 + 业务码 6020 / queue.waiting.title）
+@@ -64,10 +64,13 @@ const (
  	// 不是账号级限流：队列按账号等级全局共享，换号不会改变排队位置。账号不冷却、
  	// 不计数、不禁用；请求仍按 MaxRotate 轮转，最终以 429 返回让客户端等待。
  	ErrUpstreamQueue
@@ -283,7 +279,7 @@ index 1455e34..9fb7f1d 100644
  	case ErrHardCredit:
  		return "hard_credit"
  	case ErrSoftRate:
-@@ -622,6 +625,10 @@ func Classify(status int, body string) ErrKind {
+@@ -644,6 +647,10 @@ func Classify(status int, body string) ErrKind {
  	if sessionDeadRule.hit(body, lower) {
  		return ErrSessionDead
  	}
@@ -294,7 +290,7 @@ index 1455e34..9fb7f1d 100644
  	// 401 兜底（**无 12153** 的纯 401）：上游网关拦截页、空体、纯 HTML 都落到
  	// 这里。单列 ErrAuthRejected 而不是 ErrClient —— 见该 errkind 的注释：
  	// ErrClient 只换号不罚号，坏号会在池里反复被选中；而这一类的正确处置是
-@@ -629,13 +636,6 @@ func Classify(status int, body string) ErrKind {
+@@ -651,13 +658,6 @@ func Classify(status int, body string) ErrKind {
  	if status == http.StatusUnauthorized {
  		return ErrAuthRejected
  	}
@@ -308,9 +304,9 @@ index 1455e34..9fb7f1d 100644
  	if accountFaultRule.hit(body, lower) {
  		return ErrAccountFault
  	}
-@@ -761,14 +761,6 @@ type Client struct {
- 	// 只压 chat：refresh/checkin/billing 的请求体都在几 KB 量级，压了纯耗 CPU。
- 	GzipBody bool
+@@ -800,14 +800,6 @@ type Client struct {
+ 	refreshMu       sync.Mutex
+ 	refreshInFlight map[string]*refreshFlight
  
 -	// channelBlocked 记录被渠道校验拦过的账号 → 到期时间（issue #296）。
 -	// 命中后该账号后续请求**优先走 /console**（官方客户端路径），不必每次都先
@@ -320,10 +316,10 @@ index 1455e34..9fb7f1d 100644
 -	channelBlockedMu sync.Mutex
 -	channelBlocked   map[string]time.Time
 -
- 	// UserAgent 出站 User-Agent 显式覆盖（非空时全路径生效，优先于默认 WorkBuddy
- 	// 三段式与 billingUA 单段式）。空 = 默认官方形态：chat/refresh/FetchModels 走
- 	// `WorkBuddy/<ver> WorkBuddy/<ver> CLI/<cliVer>`；billing/checkin 走 `WorkBuddy/<ver>`
-@@ -1196,6 +1188,7 @@ func IsChannelCheck(body string) bool {
+ 	// UserAgent 出站 User-Agent 显式覆盖（非空时全路径生效，优先于 ua_style 形态
+ 	// 与 billingUA 单段式）。空 = 默认官方形态：chat/refresh/FetchModels 走
+ 	// `WorkBuddy/<ver>`（global 为 `WorkBuddy AI/<ver>`）；billing/checkin 走
+@@ -1394,6 +1386,7 @@ func IsChannelCheck(body string) bool {
  	}
  	return strings.Contains(body, "渠道校验") ||
  		strings.Contains(lower, "channel verification") ||
@@ -331,7 +327,7 @@ index 1455e34..9fb7f1d 100644
  		strings.Contains(lower, "official client")
  }
  
-@@ -1251,14 +1244,6 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
+@@ -1450,14 +1443,6 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
  	outBody, contentEncoding := c.outboundBody(prepared)
  	// gzipRetried 防止「压缩版失败 → 未压缩重试」再次进入同一分支。
  	gzipRetried := false
@@ -346,7 +342,7 @@ index 1455e34..9fb7f1d 100644
  	for i := 0; i < len(paths); i++ {
  		path := paths[i]
  		url := c.chatBase(a) + path
-@@ -1299,7 +1284,7 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
+@@ -1498,7 +1483,7 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
  			// 上游不接受压缩请求体（issue #297 兜底）：改成未压缩重发**同一条路径**。
  			// 只重试一次，且只对 415 / 「解析失败」类 400 生效 —— 其他 4xx 是请求本身
  			// 的问题，重发只是多打一次上游。
@@ -355,7 +351,7 @@ index 1455e34..9fb7f1d 100644
  				gzipUnsupported(resp.StatusCode, string(raw)) {
  				gzipRetried = true
  				contentEncoding = ""
-@@ -1312,79 +1297,7 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
+@@ -1511,79 +1496,7 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
  			kind := Classify(resp.StatusCode, string(raw))
  			log.Printf("WARN: [upstream] chat_stream acct=%s: upstream %d %s body=%s",
  				logfmt.Label(a.UID, a.Nickname), resp.StatusCode, kind, truncate(string(raw), 200))
@@ -436,7 +432,7 @@ index 1455e34..9fb7f1d 100644
  			// 分类一次、随 Kind 信封返回（含 Retry-After 头解析，P1-2）：
  			// ErrNone 是防御分支（≥400 不应产生 None），返回原文让 handler 兜底。
  			if kind == ErrNone {
-@@ -1411,10 +1324,6 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
+@@ -1610,10 +1523,6 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
  // 只有 ~1Mbps 时首字节要等 20-30 秒 —— 压到 1/4.5 就是实打实的提速。
  const gzipBodyThreshold = 64 << 10
  
@@ -447,7 +443,7 @@ index 1455e34..9fb7f1d 100644
  // outboundBody 按配置决定 chat 请求体是否压缩，返回最终 body 与 Content-Encoding。
  // gzip 失败（理论上只有内存不足）时原样返回未压缩 body，不阻断请求。
  func (c *Client) outboundBody(body []byte) ([]byte, string) {
-@@ -1465,66 +1374,9 @@ func gzipUnsupported(status int, raw string) bool {
+@@ -1664,66 +1573,9 @@ func gzipUnsupported(status int, raw string) bool {
  	return false
  }
  
@@ -517,10 +513,10 @@ index 1455e34..9fb7f1d 100644
  
  // ModelInfo 动态模型信息（含 maxInputTokens/maxOutputTokens + 上游模型对象全字段）。
 diff --git a/internal/upstream/client_test.go b/internal/upstream/client_test.go
-index ba68600..4b5732a 100644
+index 6165e4c..bc10c12 100644
 --- a/internal/upstream/client_test.go
 +++ b/internal/upstream/client_test.go
-@@ -283,7 +283,6 @@ func TestClassifyContentBlocked(t *testing.T) {
+@@ -288,7 +288,6 @@ func TestClassifyContentBlocked(t *testing.T) {
  		`{"code":11128,"msg":"blocked by security policy"}`,
  		`{"code":"11128","msg":"blocked by security policy"}`,
  		`Illegal API invocation from an unapproved channel`,
@@ -528,7 +524,7 @@ index ba68600..4b5732a 100644
  	} {
  		if got := Classify(400, body); got != ErrContentBlocked {
  			t.Errorf("Classify(400, %q)=%v want ErrContentBlocked", body, got)
-@@ -1047,28 +1046,12 @@ func TestRefreshTokenExpiresInWithinCapApplied(t *testing.T) {
+@@ -1052,28 +1051,12 @@ func TestRefreshTokenExpiresInWithinCapApplied(t *testing.T) {
  	}
  }
  

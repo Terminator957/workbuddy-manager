@@ -31,6 +31,7 @@ from .realm import (
     billing_paths,
     chat_base,
     chat_paths,
+    cli_ua,
     device_token_for,
     headers as realm_headers,
     realm_of,
@@ -154,7 +155,13 @@ def _refresh_retry_after(resp: httpx.Response) -> int:
 @asynccontextmanager
 async def _risk_checked_client(client, auth: dict):
     from . import accountrisk
-    if await accountrisk.paused(str(auth.get('uid') or ''), auth['_risk_auth_dir']):
+    uid = str(auth.get('uid') or '')
+    directory = auth['_risk_auth_dir']
+    # 分组账号池的账号不在上游实例里，查 /status 会把默认池数据带进来；
+    # 这类调用方标记 _risk_cached，只读本端风险表。
+    paused = (accountrisk.paused_cached(uid, directory)
+              if auth.get('_risk_cached') else await accountrisk.paused(uid, directory))
+    if paused:
         raise RuntimeError('账号已保护性暂停，未向腾讯发送请求；请先检查账号预警')
     async with client as active:
         yield active
@@ -528,6 +535,7 @@ def write_auth_file(account: dict, auth_dir: Path | None = None,
         old_device_token = ''
         old_proxy = ''
         old_weight = None
+        old_skip_tasks = False
         if existed:
             try:
                 old = json.loads(target.read_text(encoding='utf-8'))
@@ -535,6 +543,7 @@ def write_auth_file(account: dict, auth_dir: Path | None = None,
                     old_device_token = str(old.get('device_token') or '')
                     old_proxy = str(old.get('proxy') or '')
                     old_weight = old.get('weight')
+                    old_skip_tasks = old.get('skip_tasks') is True
             except Exception:  # noqa: BLE001
                 old_device_token = ''
 
@@ -571,6 +580,13 @@ def write_auth_file(account: dict, auth_dir: Path | None = None,
         if (isinstance(weight, (int, float)) and not isinstance(weight, bool)
                 and weight > 0):
             payload['weight'] = weight
+
+        # 账号级「不参与定时任务」（issue #437）：与 weight 同一套「文件没提就沿用
+        # 旧值」的语义。重登 / 覆盖导入是按响应重建整份文件，不保留它就会把用户
+        # 的「只转发、不跑任务」静默清掉，企业账号随即又开始白打 400/10001。
+        skip_tasks = account.get('skip_tasks', old_skip_tasks)
+        if skip_tasks is True:
+            payload['skip_tasks'] = True
 
         # 原子替换的完整理由见 `_atomic_write_json`（热加载读到空文件会误判账号被删）
         _atomic_write_json(target, payload)
@@ -610,7 +626,11 @@ async def refresh_token(auth: dict) -> tuple[bool, str, dict]:
     refresh = str(auth.get('refresh_token') or '').strip()
     if '_risk_auth_dir' in auth:
         from . import accountrisk
-        if await accountrisk.paused(str(auth.get('uid') or ''), auth['_risk_auth_dir']):
+        uid = str(auth.get('uid') or '')
+        directory = auth['_risk_auth_dir']
+        paused = (accountrisk.paused_cached(uid, directory)
+                  if auth.get('_risk_cached') else await accountrisk.paused(uid, directory))
+        if paused:
             return False, '账号已保护性暂停，未发送刷新请求；请先检查账号预警；限时暂停到期自动允许重试，需人工复核时使用预警中的解除暂停', {}
     if not refresh:
         return False, '该账号没有 refreshToken（只能重新扫码或登录）', {}
@@ -640,9 +660,15 @@ async def refresh_token(auth: dict) -> tuple[bool, str, dict]:
     if resp.status_code >= 400:
         if resp.status_code == 429:
             paused = False
+            retry_after = _refresh_retry_after(resp)
             if '_risk_auth_dir' in auth:
                 from . import accountrisk
-                paused = await accountrisk.pause_refresh(str(auth.get('uid') or ''), auth['_risk_auth_dir'], retry_after=_refresh_retry_after(resp))
+                paused = await accountrisk.pause_refresh(
+                    str(auth.get('uid') or ''),
+                    auth['_risk_auth_dir'],
+                    retry_after=retry_after,
+                    detail=f'token refresh throttled (http 429, retry_after={retry_after}s)',
+                )
             return False, ('令牌刷新接口限流（HTTP 429），不是凭证失效；'
                            + ('已保护性暂停该账号，请查看账号预警' if paused else '请查看账号预警，暂停状态尚未确认')), {}
         # 12153 / session dead 的典型表现：refreshToken 也失效了，只能重新登录。
@@ -678,7 +704,7 @@ async def refresh_token(auth: dict) -> tuple[bool, str, dict]:
     if isinstance(body.get('domain'), str) and body['domain']:
         out['domain'] = body['domain']
 
-    if '_risk_auth_dir' in auth:
+    if '_risk_auth_dir' in auth and not auth.get('_risk_cached'):
         from . import accountrisk
         await accountrisk.note_refresh_success(uid, auth['_risk_auth_dir'])
     when = out.get('expires_at')
@@ -1029,15 +1055,20 @@ async def fetch_models(auth: dict) -> tuple[bool, list | str]:
         else ['/console/enterprises/personal/models']
     )
 
-    async def _probe(paths: list[str]) -> tuple[object | None, str]:
+    async def _probe(paths: list[str], *,
+                     force_cli_ua: bool = False) -> tuple[object | None, str]:
         """按候选路径顺序取第一个成功响应，返回 (data, 错误说明)。"""
         last_code = -1
+        headers = _hdr(realm, access_token, uid)
+        if force_cli_ua:
+            # /v3/config 的 UA 门禁只放行三段式 CLI UA；默认桌面单段会被 400。
+            headers['User-Agent'] = cli_ua(realm)
         try:
             async with _account_http_client(auth) as client:
                 for path in paths:
                     resp = await client.get(
                         f'{chat_base(realm)}{path}',
-                        headers=_hdr(realm, access_token, uid),
+                        headers=headers,
                     )
                     code, body = _envelope(resp)
                     last_code = code
@@ -1050,7 +1081,7 @@ async def fetch_models(auth: dict) -> tuple[bool, list | str]:
     # 两路并发：串行会把模型中心的等待时间翻倍，而两路互不依赖。
     ent_res, v3_res = await asyncio.gather(
         _probe(enterprise_paths),
-        _probe([V3_CONFIG_PATH]),
+        _probe([V3_CONFIG_PATH], force_cli_ua=True),
     )
     ent_data, ent_err = ent_res
     v3_data, v3_err = v3_res
@@ -1803,3 +1834,214 @@ async def claim_trial(auth: dict) -> tuple[bool, str]:
         return False, f'领取 trial 失败 code={code}'
     except Exception as exc:  # noqa: BLE001
         return False, f'领取 trial 异常: {err_text(exc)}'
+
+
+def build_chat_headers_for_account(
+    auth: dict,
+    *,
+    conversation_id: str = '',
+    request_id: str = '',
+    trace_id: str | None = None,
+) -> tuple[Realm, str, dict]:
+    """构造单账号直连腾讯对话接口的完整请求头，返回 `(realm, base_url, headers)`。
+
+    与 `probe_account` 共用同一套官方客户端指纹与身份头规范（Origin / Referer / UA /
+    X-User-Id / 企业与域头 / 用量归因头 / X-Device-Token / 会话头族），确保分组账号池
+    出站流量与上游网关保持完全一致的协议形态。
+    """
+    realm = realm_of(auth)
+    access_token = str(auth.get('access_token') or '')
+    uid = str(auth.get('uid') or '')
+    enterprise_id = str(auth.get('enterprise_id') or '')
+    domain = str(auth.get('domain') or '')
+    base = domain.rstrip('/') if domain.startswith('http') else chat_base(realm)
+
+    headers = _hdr(realm, access_token, uid)
+    headers['Accept'] = 'application/json, text/event-stream'
+    headers['X-User-Id' if uid else 'X-No-User-Id'] = uid or '1'
+    if realm == GLOBAL:
+        headers['X-No-Enterprise-Id'] = '1'
+        headers['X-Domain'] = 'www.workbuddy.ai'
+    else:
+        headers['X-Enterprise-Id' if enterprise_id else 'X-No-Enterprise-Id'] = enterprise_id or '1'
+        headers['X-Domain' if domain else 'X-No-Department-Info'] = domain or '1'
+    headers['X-Product'] = 'SaaS'
+    headers.update(attribution_headers())
+    dt = device_token_for(auth)
+    if dt:
+        headers['X-Device-Token'] = dt
+    headers.update({
+        'X-Conversation-ID': conversation_id or uuid.uuid4().hex,
+        'X-Conversation-Request-ID': request_id or uuid.uuid4().hex,
+        'X-Conversation-Message-ID': uuid.uuid4().hex,
+        'X-Root-Request-ID': uuid.uuid4().hex,
+        'X-Trace-ID': trace_id or uuid.uuid4().hex,
+    })
+    return realm, base, headers
+
+
+def aggregate_chat_sse(
+    raw_sse: bytes,
+    fallback_model: str = '',
+) -> tuple[dict | None, dict | None]:
+    """将腾讯对话接口返回的 SSE 字节流聚合为标准 OpenAI 非流式 `chat.completion` 对象。
+
+    返回 `(completion_dict, error_dict)`：
+      · 正常收尾：`(completion_dict, None)`；
+      · 流内返回业务错误或空流：`(None, {'code': ..., 'message': ...})`。
+    """
+    text = raw_sse.decode('utf-8', errors='replace')
+    resp_id = ''
+    created = int(time.time())
+    model = fallback_model
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    tool_by_idx: dict[int, dict] = {}
+    tool_id_slot: dict[str, int] = {}
+    finish_reason: str | None = None
+    usage: dict = {}
+    valid_frames = 0
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line.startswith('data:'):
+            continue
+        payload = line[5:].strip()
+        if not payload:
+            continue
+        if payload == '[DONE]':
+            break
+        try:
+            event = json.loads(payload)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+
+        if event.get('error') and not event.get('choices'):
+            err = event['error']
+            if isinstance(err, dict):
+                msg = str(err.get('message') or err.get('msg') or err)
+                code = err.get('code')
+                try:
+                    nested = json.loads(msg)
+                    if isinstance(nested, dict):
+                        code = nested.get('code', code)
+                        msg = str(nested.get('msg') or nested.get('message') or msg)
+                except ValueError:
+                    pass
+                partial = bool(content_parts or reasoning_parts or tool_by_idx)
+                return None, {'code': code, 'message': msg, 'raw': payload,
+                              'partial': partial}
+            return None, {'code': None, 'message': str(err), 'raw': payload,
+                          'partial': bool(content_parts or reasoning_parts or tool_by_idx)}
+
+        if event.get('code') not in (None, 0, 200) and not event.get('choices'):
+            return None, {
+                'code': event.get('code'),
+                'message': str(event.get('msg') or event.get('message') or payload),
+                'raw': payload,
+                # 已经产出过内容/工具调用的流再报错：不能换号重试，否则同一请求
+                # 会在两个账号上各生成一次，客户端只收到后者（双计费）。
+                'partial': bool(content_parts or reasoning_parts or tool_by_idx),
+            }
+
+        valid_frames += 1
+        if isinstance(event.get('id'), str) and event['id']:
+            resp_id = event['id']
+        if isinstance(event.get('created'), int) and event['created'] > 0:
+            created = event['created']
+        if isinstance(event.get('model'), str) and event['model']:
+            model = event['model']
+        if isinstance(event.get('usage'), dict):
+            usage.update(event['usage'])
+
+        choices = event.get('choices')
+        if not isinstance(choices, list) or not choices:
+            continue
+        choice = choices[0] if isinstance(choices[0], dict) else {}
+        if choice.get('finish_reason'):
+            finish_reason = str(choice['finish_reason'])
+        delta = choice.get('delta') or choice.get('message') or {}
+        if not isinstance(delta, dict):
+            continue
+        c_piece = delta.get('content')
+        if isinstance(c_piece, str) and c_piece:
+            content_parts.append(c_piece)
+        r_piece = delta.get('reasoning_content')
+        if isinstance(r_piece, str) and r_piece:
+            reasoning_parts.append(r_piece)
+
+        for tc in delta.get('tool_calls') or []:
+            if not isinstance(tc, dict):
+                continue
+            # 腾讯偶尔省略 index。此时按 id 归槽；同一调用的后续参数帧通常
+            # 只带 index、不带 id，所以已有 id 映射优先。都没有时沿用最后
+            # 一个槽位（参数续传），避免把多个调用错误合并/拆开。
+            raw_idx = tc.get('index')
+            if isinstance(raw_idx, int) and not isinstance(raw_idx, bool):
+                idx = raw_idx
+            elif isinstance(raw_idx, str) and raw_idx.strip().isdigit():
+                idx = int(raw_idx.strip())
+            else:
+                tc_id = str(tc.get('id') or '').strip()
+                if tc_id and tc_id in tool_id_slot:
+                    idx = tool_id_slot[tc_id]
+                elif tc_id:
+                    idx = len(tool_by_idx)
+                    tool_id_slot[tc_id] = idx
+                elif tool_by_idx:
+                    idx = max(tool_by_idx)
+                else:
+                    idx = 0
+            slot = tool_by_idx.setdefault(idx, {
+                'id': '',
+                'type': 'function',
+                'function': {'name': '', 'arguments': ''},
+            })
+            if isinstance(tc.get('id'), str) and tc['id']:
+                slot['id'] = tc['id']
+            if isinstance(tc.get('type'), str) and tc['type']:
+                slot['type'] = tc['type']
+            fn = tc.get('function')
+            if isinstance(fn, dict):
+                if isinstance(fn.get('name'), str) and fn['name']:
+                    if not slot['function']['name']:
+                        slot['function']['name'] = fn['name']
+                    elif fn['name'] != slot['function']['name']:
+                        slot['function']['name'] += fn['name']
+                if isinstance(fn.get('arguments'), str) and fn['arguments']:
+                    slot['function']['arguments'] += fn['arguments']
+
+    if valid_frames == 0:
+        return None, {'code': 'empty_stream', 'message': '上游流为空（未收到有效数据帧）', 'raw': text[:500]}
+
+    message: dict = {
+        'role': 'assistant',
+        'content': ''.join(content_parts) if content_parts or not tool_by_idx else None,
+    }
+    if reasoning_parts:
+        message['reasoning_content'] = ''.join(reasoning_parts)
+    if tool_by_idx:
+        ordered = []
+        for idx in sorted(tool_by_idx):
+            item = tool_by_idx[idx]
+            if not item['id']:
+                item['id'] = f'call_{uuid.uuid4().hex[:12]}'
+            ordered.append(item)
+        message['tool_calls'] = ordered
+        if not finish_reason:
+            finish_reason = 'tool_calls'
+
+    return {
+        'id': resp_id or f'chatcmpl-{uuid.uuid4().hex[:16]}',
+        'object': 'chat.completion',
+        'created': created,
+        'model': model or fallback_model,
+        'choices': [{
+            'index': 0,
+            'message': message,
+            'finish_reason': finish_reason or 'stop',
+        }],
+        'usage': usage,
+    }, None

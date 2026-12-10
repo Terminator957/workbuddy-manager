@@ -1,0 +1,562 @@
+diff --git a/cmd/activity/main.go b/cmd/activity/main.go
+index fa6ac4b..9bcd3ef 100644
+--- a/cmd/activity/main.go
++++ b/cmd/activity/main.go
+@@ -36,9 +36,9 @@ import (
+ // cfgFile 只取本工具需要的字段；Schedule 段直接用 internal/config.Schedule
+ // （与 cmd/server 同源），其余段保持精简内联。
+ type cfgFile struct {
+-	AuthDir   string            `json:"auth_dir"`
+-	StateFile string            `json:"state_file"`
+-	Schedule  config.Schedule   `json:"schedule"`
++	AuthDir   string          `json:"auth_dir"`
++	StateFile string          `json:"state_file"`
++	Schedule  config.Schedule `json:"schedule"`
+ 	Upstream  struct {
+ 		TimeoutSeconds int `json:"timeout_seconds"`
+ 	} `json:"upstream"`
+@@ -103,7 +103,7 @@ func main() {
+ 		CheckinHours:        c.Schedule.CheckinHours,
+ 		TravelHours:         c.Schedule.TravelHours,
+ 		ActivityHours:       c.Schedule.ActivityHours,
+-		KeepaliveHours:       c.Schedule.KeepaliveHours,
++		KeepaliveHours:      c.Schedule.KeepaliveHours,
+ 		ActivityReportCount: c.Schedule.ActivityReportCount,
+ 	})
+ 	sch.RunActivityNow()
+diff --git a/cmd/credit/main.go b/cmd/credit/main.go
+index 95136e1..f9752d2 100644
+--- a/cmd/credit/main.go
++++ b/cmd/credit/main.go
+@@ -156,4 +156,4 @@ func printPretty(accounts []accountResult, totalRemain, totalUsed, totalSize int
+ 	for _, f := range failed {
+ 		fmt.Printf("⚠️ %s\n", f)
+ 	}
+-}
+\ No newline at end of file
++}
+diff --git a/cmd/credit/main_test.go b/cmd/credit/main_test.go
+index d1f8267..2730cf9 100644
+--- a/cmd/credit/main_test.go
++++ b/cmd/credit/main_test.go
+@@ -183,6 +183,7 @@ func TestCollectEmptyTokenFileSkipped(t *testing.T) {
+ 		t.Errorf("accounts=%+v want 0（空 token 文件被 Parse 跳过）", accounts)
+ 	}
+ }
++
+ // TestCollectLoadsNonHyphenAuthFile (P2-10 RED)：collect 此前私用
+ // workbuddy-*.json 窄 glob，不带连字符的文件被跳过；改为 auth.LoadAuthFiles
+ // 后应与网关口径一致（宽侧 workbuddy*.json）。
+diff --git a/cmd/login/endpoint_test.go b/cmd/login/endpoint_test.go
+index c431e70..a469fe7 100644
+--- a/cmd/login/endpoint_test.go
++++ b/cmd/login/endpoint_test.go
+@@ -47,4 +47,4 @@ func TestCommonHeadersPerOrigin(t *testing.T) {
+ 	if got := req.Header.Get("Referer"); got != "https://www.workbuddy.ai/" {
+ 		t.Errorf("Referer=%q want https://www.workbuddy.ai/", got)
+ 	}
+-}
+\ No newline at end of file
++}
+diff --git a/cmd/login/flow_test.go b/cmd/login/flow_test.go
+index f882bbb..3697f6d 100644
+--- a/cmd/login/flow_test.go
++++ b/cmd/login/flow_test.go
+@@ -246,4 +246,4 @@ func TestValidateRealmMatch(t *testing.T) {
+ 			}
+ 		})
+ 	}
+-}
+\ No newline at end of file
++}
+diff --git a/cmd/login/realm_test.go b/cmd/login/realm_test.go
+index 3f8eb9e..0247464 100644
+--- a/cmd/login/realm_test.go
++++ b/cmd/login/realm_test.go
+@@ -143,9 +143,9 @@ func TestBuildLoginOutputRealmAlwaysSet(t *testing.T) {
+ 	}{UID: "u1", Nickname: "n1"}
+ 
+ 	cases := []struct {
+-		name     string
+-		realm    string
+-		domain   string
++		name      string
++		realm     string
++		domain    string
+ 		wantRealm string
+ 	}{
+ 		{name: "显式 global 优先", realm: "global", domain: "www.codebuddy.cn", wantRealm: "global"},
+diff --git a/cmd/server/global_config_test.go b/cmd/server/global_config_test.go
+index e381989..f18f099 100644
+--- a/cmd/server/global_config_test.go
++++ b/cmd/server/global_config_test.go
+@@ -73,4 +73,4 @@ func TestGlobalEnabledExplicitOffEscapeHatch(t *testing.T) {
+ 	if c.Global.Enabled {
+ 		t.Error("explicit global.enabled=false must disable")
+ 	}
+-}
+\ No newline at end of file
++}
+diff --git a/cmd/trial/main.go b/cmd/trial/main.go
+index dd43a8e..1700f8d 100644
+--- a/cmd/trial/main.go
++++ b/cmd/trial/main.go
+@@ -127,4 +127,3 @@ func main() {
+ 	fmt.Printf("\ntotal=%d ok=%d already=%d na=%d fail=%d\n",
+ 		len(rows), okN, alreadyN, notAppN, failN)
+ }
+-
+diff --git a/internal/auth/realm_test.go b/internal/auth/realm_test.go
+index e01146f..94b02b6 100644
+--- a/internal/auth/realm_test.go
++++ b/internal/auth/realm_test.go
+@@ -187,6 +187,7 @@ func TestSaveAtomicWritesRealm(t *testing.T) {
+ 		t.Error("roundtrip global account IsGlobal()=false")
+ 	}
+ }
++
+ // TestBackfillRealmDomain CN/global 按原始 domain 推断（backfill 为导出空 realm 字段服务）。
+ func TestBackfillRealmDomain(t *testing.T) {
+ 	t.Parallel() // 不触碰全局开关
+@@ -259,12 +260,12 @@ func TestResolveRealm(t *testing.T) {
+ 	cases := []struct {
+ 		explicit, domain, want string
+ 	}{
+-		{"global", "www.codebuddy.cn", "global"},   // 显式优先：cn domain 也写 global
+-		{"cn", "www.workbuddy.ai", "cn"},           // 显式优先：global domain 也写 cn
+-		{"", "www.workbuddy.ai", "global"},         // 缺省按 domain 推断
++		{"global", "www.codebuddy.cn", "global"}, // 显式优先：cn domain 也写 global
++		{"cn", "www.workbuddy.ai", "cn"},         // 显式优先：global domain 也写 cn
++		{"", "www.workbuddy.ai", "global"},       // 缺省按 domain 推断
+ 		{"", "workbuddy.ai", "global"},
+ 		{"", "codebuddy.cn", "cn"},
+-		{"", "", "cn"},                             // 空 domain → cn（老 CN 凭证零回归）
++		{"", "", "cn"}, // 空 domain → cn（老 CN 凭证零回归）
+ 	}
+ 	for _, c := range cases {
+ 		if got := ResolveRealm(c.explicit, c.domain); got != c.want {
+diff --git a/internal/config/schedule_test.go b/internal/config/schedule_test.go
+index 53b4117..f87bd3c 100644
+--- a/internal/config/schedule_test.go
++++ b/internal/config/schedule_test.go
+@@ -89,8 +89,8 @@ func TestNormalizeScheduleEmptyHoursFallback(t *testing.T) {
+ // TestNormalizeScheduleInvalidHour 非法小时快速失败并指向正确开关。
+ func TestNormalizeScheduleInvalidHour(t *testing.T) {
+ 	cases := []struct {
+-		s           Schedule
+-		wantSwitch  string
++		s          Schedule
++		wantSwitch string
+ 	}{
+ 		{Schedule{CheckinHours: []int{25}}, "checkin_enabled"},
+ 		{Schedule{CheckinHours: []int{-1}}, "checkin_enabled"},
+diff --git a/internal/pool/counts_realm_test.go b/internal/pool/counts_realm_test.go
+index a22b6d3..9e7c60f 100644
+--- a/internal/pool/counts_realm_test.go
++++ b/internal/pool/counts_realm_test.go
+@@ -97,4 +97,4 @@ func TestServableForRealm(t *testing.T) {
+ 	if !p.ServableNow() {
+ 		t.Error("ServableNow()=false want true (cn servable keeps existence semantics)")
+ 	}
+-}
+\ No newline at end of file
++}
+diff --git a/internal/pool/realm_test.go b/internal/pool/realm_test.go
+index c85e9c5..25d5451 100644
+--- a/internal/pool/realm_test.go
++++ b/internal/pool/realm_test.go
+@@ -119,4 +119,4 @@ func TestPickExcludingForRealmTried(t *testing.T) {
+ 	if realmOf(a) != "cn" {
+ 		t.Fatalf("picked non-cn %s", a.UID)
+ 	}
+-}
+\ No newline at end of file
++}
+diff --git a/internal/scheduler/wake_test.go b/internal/scheduler/wake_test.go
+index 36b5368..55d6278 100644
+--- a/internal/scheduler/wake_test.go
++++ b/internal/scheduler/wake_test.go
+@@ -139,8 +139,8 @@ func TestRunCatchesUpAfterSleep(t *testing.T) {
+ 	done := make(chan struct{})
+ 	go func() { s.Run(ctx); close(done) }()
+ 
+-	time.Sleep(200 * time.Millisecond)                // 让 Run 进入等待（等 21:00）
+-	clock.Add(int64(13*time.Hour + 5*time.Minute))    // 睡一夜：20:00 → 次日 09:05
++	time.Sleep(200 * time.Millisecond)             // 让 Run 进入等待（等 21:00）
++	clock.Add(int64(13*time.Hour + 5*time.Minute)) // 睡一夜：20:00 → 次日 09:05
+ 
+ 	deadline := time.Now().Add(5 * time.Second)
+ 	for time.Now().Before(deadline) && f.checkinCalls.Load() == 0 {
+diff --git a/internal/server/resolve_model.go b/internal/server/resolve_model.go
+index d523103..3a92352 100644
+--- a/internal/server/resolve_model.go
++++ b/internal/server/resolve_model.go
+@@ -23,4 +23,4 @@ func resolveModel(model string) (realm, bare string) {
+ }
+ 
+ // ResolveModel 是 resolveModel 的导出面（跨包调用）。
+-func ResolveModel(model string) (realm, bare string) { return resolveModel(model) }
+\ No newline at end of file
++func ResolveModel(model string) (realm, bare string) { return resolveModel(model) }
+diff --git a/internal/server/resolve_model_test.go b/internal/server/resolve_model_test.go
+index 48677ee..2513f3d 100644
+--- a/internal/server/resolve_model_test.go
++++ b/internal/server/resolve_model_test.go
+@@ -6,9 +6,9 @@ import "testing"
+ // 取第一个 ":"，前段为 cn/global 才剥离，否则 (cn, 原串)。
+ func TestResolveModel(t *testing.T) {
+ 	cases := []struct {
+-		in           string
+-		wantRealm    string
+-		wantBare     string
++		in        string
++		wantRealm string
++		wantBare  string
+ 	}{
+ 		{"cn:glm-5.2", "cn", "glm-5.2"},
+ 		{"global:gpt-5.4", "global", "gpt-5.4"},
+@@ -32,7 +32,7 @@ func TestResolveModelEdge(t *testing.T) {
+ 	}{
+ 		{"", "cn", ""},
+ 		{":", "cn", ":"},
+-		{":model", "cn", ":model"}, // 空前缀不匹配 cn/global，不剥离
++		{":model", "cn", ":model"},             // 空前缀不匹配 cn/global，不剥离
+ 		{"GLOBAL:gpt-5", "cn", "GLOBAL:gpt-5"}, // 大小写敏感：不做归一
+ 		{"global:", "global", ""},              // 前缀合法 + 空裸名仍剥离
+ 		{"global:gpt-5.4", "global", "gpt-5.4"},
+@@ -44,4 +44,4 @@ func TestResolveModelEdge(t *testing.T) {
+ 			t.Errorf("resolveModel(%q)=(%q,%q) want (%q,%q)", c.in, realm, bare, c.wantRealm, c.wantBare)
+ 		}
+ 	}
+-}
+\ No newline at end of file
++}
+diff --git a/internal/session/session_test.go b/internal/session/session_test.go
+index b4253b7..b74f755 100644
+--- a/internal/session/session_test.go
++++ b/internal/session/session_test.go
+@@ -127,10 +127,10 @@ func TestExtractKeyPriority(t *testing.T) {
+ 		{`{"metadata":{"conversation_id":"mc","user_id":"mu"},"conversation_id":"top"}`, "mc"}, // metadata.conversation_id 优先
+ 		{`{"conversation_id":"top"}`, "top"},                                                   // 顶层 conversation_id
+ 		// P1-anti-monopoly：user_id 不再是粘性键（对话级粒度修正，键序四键全 conversation 维度）。
+-		{`{"metadata":{"user_id":"mu"}}`, ""},    // user_id 单独出现 → 空（不生成粘性）
+-		{`{"user_id":"mu"}}`, ""},                // 顶层 user_id 从未支持，保持空
++		{`{"metadata":{"user_id":"mu"}}`, ""},        // user_id 单独出现 → 空（不生成粘性）
++		{`{"user_id":"mu"}}`, ""},                    // 顶层 user_id 从未支持，保持空
+ 		{`{"metadata":{"conversation_id":123}}`, ""}, // 非字符串 → 空
+-		{`not-json`, ""}, // 非法 JSON → 空
++		{`not-json`, ""},                             // 非法 JSON → 空
+ 		// issue #35：客户端实际发 camelCase conversationId，ExtractKey 必须识别。
+ 		{`{"conversationId":"abc"}`, "abc"},                                            // 顶层 camelCase
+ 		{`{"metadata":{"conversationId":"abc"}}`, "abc"},                               // metadata.camelCase
+diff --git a/internal/upstream/client_english_test.go b/internal/upstream/client_english_test.go
+index 136a570..203b17f 100644
+--- a/internal/upstream/client_english_test.go
++++ b/internal/upstream/client_english_test.go
+@@ -8,7 +8,7 @@ import (
+ func TestParseRateReset_English(t *testing.T) {
+ 	future := time.Now().Add(35 * time.Minute)
+ 	ts := future.In(softRateResetLoc).Format("2006-01-02 15:04:05")
+-	
++
+ 	cases := []struct {
+ 		name string
+ 		body string
+@@ -35,7 +35,7 @@ func TestParseRateReset_English(t *testing.T) {
+ 			ok:   false,
+ 		},
+ 	}
+-	
++
+ 	for _, c := range cases {
+ 		t.Run(c.name, func(t *testing.T) {
+ 			got, ok := ParseRateReset(c.body)
+diff --git a/internal/upstream/context_catalog.go b/internal/upstream/context_catalog.go
+index b3bfc88..0985bfb 100644
+--- a/internal/upstream/context_catalog.go
++++ b/internal/upstream/context_catalog.go
+@@ -53,10 +53,10 @@ var contextCapFallback = map[string]contextCap{
+ 	"kimi-k2.8-preview": {context: 1048576, maxOutput: 0},      // models.dev（Kimi K2.8 Preview 1M；输出上限未收录，省略）
+ 
+ 	// ---- MiniMax / 混元（tencent）----
+-	"minimax-m3":   {context: 512000, maxOutput: 512000},  // 实测（CN 512K）；输出 models.dev 共识 512000
+-	"hy3":          {context: 192000, maxOutput: 64000},   // 实测（CN 192K/64K，repo hy3 抓取样本同值）
+-	"hy3-preview":  {context: 262144, maxOutput: 64000},   // models.dev（共识 262144/64000）
+-	"hy4-preview":  {context: 1000000, maxOutput: 64000},  // 实测外推 + models.dev（~1M/64000）
++	"minimax-m3":    {context: 512000, maxOutput: 512000}, // 实测（CN 512K）；输出 models.dev 共识 512000
++	"hy3":           {context: 192000, maxOutput: 64000},  // 实测（CN 192K/64K，repo hy3 抓取样本同值）
++	"hy3-preview":   {context: 262144, maxOutput: 64000},  // models.dev（共识 262144/64000）
++	"hy4-preview":   {context: 1000000, maxOutput: 64000}, // 实测外推 + models.dev（~1M/64000）
+ 	"hy4-preview-x": {context: 1000000, maxOutput: 64000}, // 实测外推（1M）；输出同族 hy4-preview 估算
+ 
+ 	// ---- DeepSeek 家族 ----
+diff --git a/internal/upstream/device_token.go b/internal/upstream/device_token.go
+index 47cdf9c..566c33c 100644
+--- a/internal/upstream/device_token.go
++++ b/internal/upstream/device_token.go
+@@ -26,11 +26,11 @@ const deviceTokenFileMaxLen = 1024
+ 
+ // deviceTokenFileCache 缓存 device token 文件读取结果（path → token+读取时刻）。
+ type deviceTokenFileCache struct {
+-	mu       sync.Mutex
+-	path     string
+-	token    string
+-	readAt   time.Time
+-	lastErr  error
++	mu      sync.Mutex
++	path    string
++	token   string
++	readAt  time.Time
++	lastErr error
+ }
+ 
+ var dtFileCache = &deviceTokenFileCache{}
+diff --git a/internal/upstream/device_token_test.go b/internal/upstream/device_token_test.go
+index 00dc35e..cb27a51 100644
+--- a/internal/upstream/device_token_test.go
++++ b/internal/upstream/device_token_test.go
+@@ -19,9 +19,9 @@ func TestDeviceTokenInjected_WhenSet(t *testing.T) {
+ 	a := &auth.Auth{AccessToken: "at", UID: "u1", DeviceToken: "tok-from-auth"}
+ 	// 用 server 端验证而非 RoundTripper 捕获：更贴近真实注入路径。
+ 	for _, tc := range []struct {
+-		name      string
+-		apply     func(c *Client, req *http.Request)
+-		wantPath  string
++		name     string
++		apply    func(c *Client, req *http.Request)
++		wantPath string
+ 	}{
+ 		{"chat", func(c *Client, req *http.Request) { c.ChatHeaders(req, a, "", ChatMeta{}) }, "/v2/chat/completions"},
+ 		{"billing", func(c *Client, req *http.Request) { c.BillingHeaders(req, a) }, "/v2/report"},
+@@ -93,10 +93,10 @@ func TestDeviceTokenFromConfigOrFile_Overrides(t *testing.T) {
+ 	}
+ 
+ 	cases := []struct {
+-		name    string
+-		auth    string
+-		cfg     string
+-		want    string
++		name string
++		auth string
++		cfg  string
++		want string
+ 	}{
+ 		{"auth_over_config", "tok-auth", "tok-config", "tok-auth"},
+ 		{"config_when_auth_empty", "", "tok-config", "tok-config"},
+@@ -116,11 +116,11 @@ func TestDeviceTokenFromConfigOrFile_Overrides(t *testing.T) {
+ 			}))
+ 			defer srv.Close()
+ 			c := &Client{
+-				HTTP:           srv.Client(),
+-				ChatHTTP:       srv.Client(),
+-				ChatBaseCN:     srv.URL,
+-				BillingBaseCN:  srv.URL,
+-				DeviceToken:    tc.cfg,
++				HTTP:            srv.Client(),
++				ChatHTTP:        srv.Client(),
++				ChatBaseCN:      srv.URL,
++				BillingBaseCN:   srv.URL,
++				DeviceToken:     tc.cfg,
+ 				DeviceTokenFile: fp,
+ 			}
+ 			req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v2/chat/completions", nil)
+diff --git a/internal/upstream/expiring_test.go b/internal/upstream/expiring_test.go
+index d689c81..002b92b 100644
+--- a/internal/upstream/expiring_test.go
++++ b/internal/upstream/expiring_test.go
+@@ -102,8 +102,8 @@ func TestUserResourceDetailedExpiringBucketFromCycleEndTime(t *testing.T) {
+ 	in30d := now.Add(30 * 24 * time.Hour).Format(packageEndLayout)
+ 	c := testClient(func(r *http.Request) (*http.Response, error) {
+ 		return mkDetailedResp(
+-			`{"PackageName":"奖励包","CycleEndTime":"`+in3d+`","CycleCapacitySize":1500,"CycleCapacityRemain":1200,"CycleCapacityUsed":300},`+
+-				`{"PackageName":"周期包","CycleEndTime":"`+in30d+`","CycleCapacitySize":500,"CycleCapacityRemain":300,"CycleCapacityUsed":200}`), nil
++			`{"PackageName":"奖励包","CycleEndTime":"` + in3d + `","CycleCapacitySize":1500,"CycleCapacityRemain":1200,"CycleCapacityUsed":300},` +
++				`{"PackageName":"周期包","CycleEndTime":"` + in30d + `","CycleCapacitySize":500,"CycleCapacityRemain":300,"CycleCapacityUsed":200}`), nil
+ 	})
+ 	remain, buckets, err := c.UserResourceDetailed(&auth.Auth{AccessToken: "at"}, 7*24*time.Hour)
+ 	if err != nil {
+@@ -122,7 +122,7 @@ func TestUserResourceDetailedExpiringBucketFromCycleEndTime(t *testing.T) {
+ 
+ // TestUserResourceDetailedSharesPackageRemainUsed 锁定单套餐取数统一到
+ // packageRemainUsed 口径：脏数据 CycleCapacityRemain=600 > Size=500 必须钳到 500
+-//（旧中间 switch 只钳负值不钳超限，会高估 remain）。
++// （旧中间 switch 只钳负值不钳超限，会高估 remain）。
+ func TestUserResourceDetailedSharesPackageRemainUsed(t *testing.T) {
+ 	c := testClient(func(r *http.Request) (*http.Response, error) {
+ 		return mkDetailedResp(
+@@ -147,9 +147,9 @@ func TestUserResourceDetailedTotalMatchesLegacy(t *testing.T) {
+ 	c := testClient(func(r *http.Request) (*http.Response, error) {
+ 		return mkDetailedResp(
+ 			// 形态 1：纯 Cycle 活跃（当天有消耗，R-C 实测只扣 Cycle 字段）。
+-			`{"PackageName":"体验版","CycleCapacitySize":500,"CycleCapacityRemain":17,"CycleCapacityUsed":482,"CapacitySize":500,"CapacityRemain":500,"CapacityUsed":0},`+
++			`{"PackageName":"体验版","CycleCapacitySize":500,"CycleCapacityRemain":17,"CycleCapacityUsed":482,"CapacitySize":500,"CapacityRemain":500,"CapacityUsed":0},` +
+ 				// 形态 2：Cycle 三零（从未使用）→ 回退 Capacity。
+-				`{"PackageName":"未使用","CapacitySize":300,"CapacityRemain":300,"CapacityUsed":0},`+
++				`{"PackageName":"未使用","CapacitySize":300,"CapacityRemain":300,"CapacityUsed":0},` +
+ 				// 形态 3：status=3 已结束裂变包（Cycle/Capacity 全套 0/100/100）。
+ 				`{"PackageName":"已结束","CycleCapacitySize":100,"CycleCapacityRemain":0,"CycleCapacityUsed":100,"CapacitySize":100,"CapacityRemain":0,"CapacityUsed":100}`), nil
+ 	})
+diff --git a/internal/upstream/growth_bonus_test.go b/internal/upstream/growth_bonus_test.go
+index 27a4df9..82f8c89 100644
+--- a/internal/upstream/growth_bonus_test.go
++++ b/internal/upstream/growth_bonus_test.go
+@@ -14,14 +14,14 @@ import (
+ 
+ // bonusStub 模拟补签卡 + 礼包/补偿端点（growth 域走 chatBase、billing 域走 billingBase）。
+ type bonusStub struct {
+-	heatErr     bool // heatmap 返回 500
+-	makeupErr   bool // makeup-cards/use 返回业务错误（无卡/无漏签）
+-	giftCredit  int64
+-	compCredit  int64
+-	heatCalls   atomic.Int32
+-	makeupBody  atomic.Value
+-	giftCalls   atomic.Int32
+-	compCalls   atomic.Int32
++	heatErr    bool // heatmap 返回 500
++	makeupErr  bool // makeup-cards/use 返回业务错误（无卡/无漏签）
++	giftCredit int64
++	compCredit int64
++	heatCalls  atomic.Int32
++	makeupBody atomic.Value
++	giftCalls  atomic.Int32
++	compCalls  atomic.Int32
+ 	// makeupTarget 传入的 target_date（断言用）。
+ }
+ 
+diff --git a/internal/upstream/headers_ids_test.go b/internal/upstream/headers_ids_test.go
+index 28c4601..110c3b7 100644
+--- a/internal/upstream/headers_ids_test.go
++++ b/internal/upstream/headers_ids_test.go
+@@ -132,4 +132,4 @@ func TestChatHeadersConversationInvalidTraceConvReqID(t *testing.T) {
+ 	if !hex16Re.MatchString(req.Header.Get("X-B3-SpanId")) {
+ 		t.Errorf("X-B3-SpanId = %q not 16 hex", req.Header.Get("X-B3-SpanId"))
+ 	}
+-}
+\ No newline at end of file
++}
+diff --git a/internal/upstream/modelsdev.go b/internal/upstream/modelsdev.go
+index 6a9aeff..b49f18d 100644
+--- a/internal/upstream/modelsdev.go
++++ b/internal/upstream/modelsdev.go
+@@ -260,12 +260,12 @@ func (f *modelsDevFetcher) fetchDoc(client *http.Client, baseOverride string) {
+ 
+ // parseModelsDevDoc 解析 models.dev api.json：{provider:{models:{id:{limit:{context,
+ // output}}}}} → 裸 id 索引。同名多 provider 采值优先级四级：官方 vendor 源
+-//（modelsDevVendorSources）> 票数众数 > provider 字典序 > 先出现。
++// （modelsDevVendorSources）> 票数众数 > provider 字典序 > 先出现。
+ // 第 3 级 provider 字典序是确定性 tie-break：聚合时维护候选的最小 provider 名
+-//（minProvider，同 doc 稳定的选择器身份），消灭 map 迭代序随机化导致的
+-//「同票先到先得」值抖动（同 binary 两次拉取同一文档可能落不同的值进 model.json，
++// （minProvider，同 doc 稳定的选择器身份），消灭 map 迭代序随机化导致的
++// 「同票先到先得」值抖动（同 binary 两次拉取同一文档可能落不同的值进 model.json，
+ // /v1/models 的 context_length 不可复现）。不引入「值字典序」——那会把
+-//「选谁」变成「选什么值」的启发式，语义不如 provider 名干净。
++// 「选谁」变成「选什么值」的启发式，语义不如 provider 名干净。
+ func parseModelsDevDoc(raw []byte) (map[string]modelsDevEntry, error) {
+ 	var doc map[string]struct {
+ 		Models map[string]struct {
+diff --git a/internal/upstream/modelsdev_test.go b/internal/upstream/modelsdev_test.go
+index 3546176..2b1431b 100644
+--- a/internal/upstream/modelsdev_test.go
++++ b/internal/upstream/modelsdev_test.go
+@@ -735,9 +735,9 @@ func TestModelsDevNegativesReStampBlocksEviction(t *testing.T) {
+ // model.json 不可复现覆盖）。
+ func TestParseModelsDevDocTieBreakDeterministic(t *testing.T) {
+ 	raw := fakeModelsDevDoc(map[string]map[string][2]int64{
+-		"agg-a": {"kimi-k3": {1000000, 131072}},
+-		"agg-b": {"kimi-k3": {1000000, 131072}},
+-		"agg-c": {"kimi-k3": {1000000, 131072}},
++		"agg-a":    {"kimi-k3": {1000000, 131072}},
++		"agg-b":    {"kimi-k3": {1000000, 131072}},
++		"agg-c":    {"kimi-k3": {1000000, 131072}},
+ 		"z-vendor": {"kimi-k3": {200000, 131072}},
+ 		"y-vendor": {"kimi-k3": {200000, 131072}},
+ 		"a-vendor": {"kimi-k3": {200000, 131072}},
+@@ -762,7 +762,7 @@ func TestParseModelsDevDocTieBreakDeterministic(t *testing.T) {
+ }
+ 
+ // TestParseModelsDevDocVendorTieBreakByProviderName T1 多官方源同票分歧
+-//（zai 与 moonshotai 都报 kimi-k3 且值不同）：两候选都 vendor=true 同票，
++// （zai 与 moonshotai 都报 kimi-k3 且值不同）：两候选都 vendor=true 同票，
+ // 旧实现「先到先得」不确定，必须由 provider 字典序（moonshotai < zai）收敛。
+ func TestParseModelsDevDocVendorTieBreakByProviderName(t *testing.T) {
+ 	raw := fakeModelsDevDoc(map[string]map[string][2]int64{
+diff --git a/internal/upstream/payload_max_completion_tokens_test.go b/internal/upstream/payload_max_completion_tokens_test.go
+index 385154b..e6767e3 100644
+--- a/internal/upstream/payload_max_completion_tokens_test.go
++++ b/internal/upstream/payload_max_completion_tokens_test.go
+@@ -51,7 +51,7 @@ func TestMaxCompletionTokensNonPositiveNotTranslated(t *testing.T) {
+ 		{"zero", `"max_completion_tokens":0`},
+ 		{"null", `"max_completion_tokens":null`},
+ 		{"negative", `"max_completion_tokens":-5`},
+-		{"float tail", `"max_completion_tokens":1.5`},     // 非整数：不翻译（不把小数尾巴搬进 max_tokens）
++		{"float tail", `"max_completion_tokens":1.5`},       // 非整数：不翻译（不把小数尾巴搬进 max_tokens）
+ 		{"non-numeric", `"max_completion_tokens":"128000"`}, // 字符串畸形：不翻译（上游 11101 自会报）
+ 	}
+ 	for _, c := range cases {
+diff --git a/internal/upstream/payload_test.go b/internal/upstream/payload_test.go
+index 86e28df..398b95e 100644
+--- a/internal/upstream/payload_test.go
++++ b/internal/upstream/payload_test.go
+@@ -302,7 +302,7 @@ func TestNormalizeToolPatterns(t *testing.T) {
+ 	}
+ 
+ 	t.Run("exa agent_run pattern normalized", func(t *testing.T) {
+-		bs := string(byte(92)) // 反斜杠，测试体经工具链多层转义易被吞，运行时拼装保真
++		bs := string(byte(92))                                                                                                                                                                                                                                                                                                                // 反斜杠，测试体经工具链多层转义易被吞，运行时拼装保真
+ 		body := `{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"agent_run","parameters":{"type":"object","properties":{"runId":{"type":"string","pattern":"^agent` + bs + bs + `_run` + bs + bs + `_"}` + `,"query":{"type":"string"}},"required":["query"]}}}]}` //nolint:lll // 实案 body 原样
+ 		out := string(PrepareBodyOptWithEfforts([]byte(body), false, nil))
+ 		if got := lookupPattern(t, out, "tools", 0, "function", "parameters", "properties", "runId", "pattern"); got != `^agent_run_` {
+diff --git a/internal/upstream/realm_test.go b/internal/upstream/realm_test.go
+index 5875126..f2f9f6e 100644
+--- a/internal/upstream/realm_test.go
++++ b/internal/upstream/realm_test.go
+@@ -20,10 +20,10 @@ func globalTestClient(t *testing.T, chatSrv, billingSrv *httptest.Server) *Clien
+ 	auth.SetGlobalEnabled(true)
+ 	t.Cleanup(func() { auth.SetGlobalEnabled(true) })
+ 	return &Client{
+-		HTTP:             &http.Client{}, // DefaultTransport → 走 httptest 服务器真实地址
+-		ChatBaseCN:       "https://chat.example",
+-		BillingBaseCN:    "https://billing.example",
+-		ChatBaseGlobal:   strings.TrimSuffix(chatSrv.URL, "/"),
++		HTTP:              &http.Client{}, // DefaultTransport → 走 httptest 服务器真实地址
++		ChatBaseCN:        "https://chat.example",
++		BillingBaseCN:     "https://billing.example",
++		ChatBaseGlobal:    strings.TrimSuffix(chatSrv.URL, "/"),
+ 		BillingBaseGlobal: strings.TrimSuffix(billingSrv.URL, "/"),
+ 		GlobalEnabled:     true,
+ 	}
+@@ -249,6 +249,7 @@ func TestGlobalChatServerFallbackErrorCode(t *testing.T) {
+ 		t.Errorf("500 calls=%v want exactly [/v2/chat/completions] (no retry)", calls)
+ 	}
+ }
++
+ // TestEffortsKeyedByRealm efforts 缓存按 realm 隔离：CN 探测写入的 supportedEfforts
+ // 不得被 global 同模型名请求复用（C-2）。global 侧无 efforts 探测 → 原样透传不降级；
+ // 同 Client 上 CN 请求仍按 CN 探测结果降级。
+@@ -287,11 +288,11 @@ func TestEffortsKeyedByRealm(t *testing.T) {
+ 
+ 	base := strings.TrimSuffix(srv.URL, "/")
+ 	c := &Client{
+-		HTTP:               http.DefaultClient,
+-		ChatBaseCN:         base,
+-		BillingBaseCN:      "https://billing.example",
+-		ChatBaseGlobal:     base,
+-		GlobalEnabled:      true,
++		HTTP:                 http.DefaultClient,
++		ChatBaseCN:           base,
++		BillingBaseCN:        "https://billing.example",
++		ChatBaseGlobal:       base,
++		GlobalEnabled:        true,
+ 		SanitizeFingerprints: true,
+ 	}
+ 	cn := &auth.Auth{AccessToken: "at", UID: "cn1", Domain: "www.codebuddy.cn"}
+diff --git a/internal/upstream/thinking_default_effort_test.go b/internal/upstream/thinking_default_effort_test.go
+index 7792e75..fd1adf4 100644
+--- a/internal/upstream/thinking_default_effort_test.go
++++ b/internal/upstream/thinking_default_effort_test.go
+@@ -58,4 +58,3 @@ func TestInjectThinkingDefaultEffortDowngrades(t *testing.T) {
+ }
+ 
+ // objFieldString 见 thinking_test.go（复用）。
+-

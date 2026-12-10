@@ -170,6 +170,14 @@ CREATE TABLE IF NOT EXISTS request_logs (
   -- 无法反映上游响应速度；首字延迟才是「上游多久开始回话」。
   -- NULL = 未采集到（非流式请求，或该版本之前的历史记录）。
   first_token_ms    INTEGER,
+  -- 首帧延迟（毫秒）：上游第一个**带负载的 `data:` 帧**到达时刻，不区分
+  -- role/推理/正文。保活注释帧（`: keepalive`）与 `data: [DONE]` 都不算 ——
+  -- 把保活算进来会让这个数字退化成建连延迟（见 gateway._has_data_frame）。
+  -- 与 first_token_ms 的区别：后者要等到首个含正文或推理的 delta，max 档下
+  -- 推理阶段很长时两者能差上百秒。对齐上游 TTFB、判断「排队/建连」快慢要看
+  -- 这一列。NULL = 未采集（非流式、只有保活与 [DONE] 的空流，或本列上线前的
+  -- 历史记录）。
+  first_frame_ms    INTEGER,
   ua                TEXT,
   error             TEXT,
   stream            INTEGER DEFAULT 0,
@@ -628,15 +636,45 @@ def _explain_db_open_failure(exc: Exception) -> str:
     return '\n'.join(lines)
 
 
+def _recover_interrupted_swap() -> None:
+    """启动时恢复「替换数据库」中断留下的现场。
+
+    `replace_database()` 是两次 rename：`target → .swap-old`、`staging → target`。
+    进程在两步之间被 kill / OOM / 断电时，`target` 不存在而 `.swap-old` 是最后
+    一份完整数据。以前只有再次调用 `replace_database()` 才会走恢复分支；正常
+    启动的 `connect()` 会直接建一个空库，用户看到「数据全没了」。
+
+    这里在打开连接前把 `.swap-old` 放回正式位置。若两者都在，说明第二次
+    rename 已完成，旧文件只是没来得及删，留给 connect() 成功后再清理。
+    """
+    target = Path(config.DB_PATH)
+    old = Path(str(target) + '.swap-old')
+    try:
+        if not target.exists() and old.exists():
+            os.replace(old, target)
+    except OSError:
+        # 恢复失败时不要阻断启动：下面 sqlite3.connect 会给出更具体的错误。
+        pass
+
+
 def connect() -> sqlite3.Connection:
     global _conn
     if _conn is None:
         config.ensure_dirs()
+        # 上次替换在「旧库改名 → 新库就位」之间崩溃时，正式库文件不存在，
+        # 最后一份完整数据在 .swap-old。这里必须先恢复，否则 sqlite3.connect
+        # 会新建一个空库，原数据静默留在残骸里（安全审查 2026-11-28）。
+        _recover_interrupted_swap()
         try:
             _conn = sqlite3.connect(str(config.DB_PATH), check_same_thread=False)
             _conn.row_factory = sqlite3.Row
             _conn.execute('PRAGMA journal_mode=WAL')
             _conn.execute('PRAGMA synchronous=NORMAL')
+            # WAL 单文件上限（issue #492）：大 DELETE 后不会自动缩文件，但 checkpoint
+            # 时超过这个上限的 `-wal` 会被截断，避免长期运行后伴生文件无限增长。
+            # 用拼接而不是参数绑定：SQLite 的 PRAGMA 不接受占位符；此处值来自
+            # config 的整数解析，不可能是外部字符串。
+            _conn.execute(f'PRAGMA journal_size_limit={int(config.JOURNAL_SIZE_LIMIT)}')
             _conn.executescript(SCHEMA)
             _migrate(_conn)
         except sqlite3.OperationalError as exc:
@@ -658,6 +696,14 @@ def connect() -> sqlite3.Connection:
         ensure_hourly_today()
         # 启动时也清一次侧表：低流量部署可能很久攒不够触发周期清理的写入量。
         _prune_side_tables()
+        # 新库已确认可打开：上一次替换留下的 .swap-old 只是没删掉的旧副本。
+        # 放在所有初始化成功之后才删——中途失败时它还是唯一的回滚副本。
+        try:
+            Path(str(config.DB_PATH) + '.swap-old').unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
     return _conn
 
 
@@ -778,6 +824,8 @@ _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ('usage_daily', 'credit', 'REAL NOT NULL DEFAULT 0'),
     # 首字延迟：可空（历史记录与非流式请求为 NULL）
     ('request_logs', 'first_token_ms', 'INTEGER'),
+    # 首帧延迟：可空（同上）。与 first_token_ms 分开存，见建表注释。
+    ('request_logs', 'first_frame_ms', 'INTEGER'),
     # 版本（cn / global）：界面按版本切换时日志与统计要跟着切。
     # 历史记录为 NULL —— 读的时候按 cn 归类（见 realm_of_model 的注释）。
     ('request_logs', 'realm', 'TEXT'),
@@ -1396,6 +1444,30 @@ def add_task_logs(entries: list[dict]) -> int:
         return conn.total_changes - before
 
 
+def existing_task_log_keys(keys: list[str]) -> set[str]:
+    """返回 `keys` 中**已经存在**于 task_logs 的 dedup_key 集合。
+
+    采集器需要区分「这一批里哪些是新增行」：只有新增行才该交给预警分类器
+    （issue #405 —— 容器日志尾部 3000 行里的历史失败行如果每 30 秒重放一次，
+    用户确认/删除后预警都会「复活」）。dedup_key 是 UNIQUE，按批 IN 查询很轻。
+    """
+    wanted = [str(k) for k in keys if str(k or '')]
+    if not wanted:
+        return set()
+    out: set[str] = set()
+    with _lock:
+        conn = connect()
+        for i in range(0, len(wanted), 500):
+            chunk = wanted[i:i + 500]
+            placeholders = ','.join('?' * len(chunk))
+            rows = conn.execute(
+                f'SELECT dedup_key FROM task_logs WHERE dedup_key IN ({placeholders})',
+                chunk,
+            ).fetchall()
+            out.update(str(r[0]) for r in rows)
+    return out
+
+
 def _clean(text: object, limit: int = 500) -> str:
     """把外部文本清成单行：去控制字符并截断。
 
@@ -1451,7 +1523,8 @@ _ip_log_writes = 0
 # 每天 1400+ 行。此前没有任何清理机制——`ip_access_logs` 有行数上限，它没有。
 # 按当前速率一年约 50 万行、上百 MB，`/api/logs` 的查询与页面都会越来越慢。
 #
-# 取 90 天：统计页最长的展示窗口是 30 天（`_DAYS_MAX` 之外的实际用法），
+# 取 90 天（部署层可用 WB_REQUEST_LOG_RETENTION_DAYS 覆盖，0 = 永久保留）：
+# 统计页最长的展示窗口是 30 天（`_DAYS_MAX` 之外的实际用法），
 # 「修复统计 / 重建统计」也只需覆盖到用量表还有意义的时段；再久的明细对用户
 # 没有用途，而按月归档属于另一件事（真要长期留存应导出，不是留在大表里）。
 #
@@ -1459,6 +1532,43 @@ _ip_log_writes = 0
 # 删掉 90 天前的日志后，那段时期的用量统计**不能再重建**（现有数据不受影响，
 # 只是无法重算）。这是刻意的：90 天前的用量早已定稿，不值得为它永久保留明细。
 _REQUEST_LOG_RETAIN_DAYS = 90
+# 实际取值以 config 为准（issue #492）：环境变量可在部署层覆盖，0 = 永久保留。
+# 保留上面的常量作为兼容/测试默认值，不在 import 时把环境值冻结进 db 模块。
+def _request_log_retention_days() -> int:
+    days = getattr(config, 'REQUEST_LOG_RETENTION_DAYS', _REQUEST_LOG_RETAIN_DAYS)
+    try:
+        return max(0, int(days))
+    except (TypeError, ValueError):
+        return _REQUEST_LOG_RETAIN_DAYS
+
+
+# 允许维护任务按 ts 清理的表。表名无法用占位符绑定，所以必须白名单；
+# 新增一张表的保留策略时，这里也要显式加一行。
+_PRUNE_TARGETS = frozenset({'request_logs', 'checkin_logs', 'account_risk_events'})
+
+
+def prune_older_than(table: str, cutoff: int) -> int:
+    """删除 ``table`` 中 ``ts < cutoff`` 的行，返回删除条数（issue #492）。
+
+    与 `execute()` 不同，它返回 rowcount：维护任务需要把「清了多少」写进日志，
+    而 `execute()` 返回的是 lastrowid（DELETE 恒为 0）。
+    """
+    if table not in _PRUNE_TARGETS:
+        raise ValueError(f'不允许清理的表：{table}')
+    with _lock:
+        conn = connect()
+        try:
+            cur = conn.execute(f'DELETE FROM {table} WHERE ts < ?', (int(cutoff),))
+        except Exception:
+            # 同 execute()：失败必须回滚，否则写锁会一直挂在共享连接上。
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            raise
+        conn.commit()
+        return int(cur.rowcount)
+
 
 # 清理间隔：按行数触发（每 2000 次写入检查一次），与 ip 日志同款思路——
 # 不必每次写入都查一次。检查本身用索引列 ts，成本可忽略。
@@ -1486,33 +1596,44 @@ def _prune_side_tables() -> None:
     hourly_cutoff = time.strftime('%Y-%m-%d',
                                   time.localtime(now - _HOURLY_RETAIN_DAYS * 86400))
     task_cutoff = now - _TASK_LOG_RETAIN_DAYS * 86400
-    for sql, args in (
+    targets = [
         ('DELETE FROM usage_hourly WHERE day < ?', (hourly_cutoff,)),
         ('DELETE FROM task_logs WHERE ts < ?', (task_cutoff,)),
-        ('DELETE FROM request_account_matches WHERE ts < ?',
-         (now - _REQUEST_LOG_RETAIN_DAYS * 86400,)),
         # 保留最新 N 行：删除 id <= 第 N+1 新那行的 id；不足 N 行时子查询为 NULL，
         # `id <= NULL` 不成立，什么都不会删。
         ('DELETE FROM audit_logs WHERE id <= (SELECT id FROM audit_logs '
          'ORDER BY id DESC LIMIT 1 OFFSET ?)', (_AUDIT_LOG_MAX_ROWS,)),
-    ):
+    ]
+    # request_account_matches 跟随请求日志的保留期；请求日志设为「永久」时
+    # 匹配消费记录也不能先被清掉（否则同一上游事件可能被重新分配）。
+    req_days = _request_log_retention_days()
+    if req_days > 0:
+        targets.insert(2, ('DELETE FROM request_account_matches WHERE ts < ?',
+                           (now - req_days * 86400,)))
+    for sql, args in targets:
         try:
             execute(sql, args)
         except Exception:  # noqa: BLE001
             pass
 
 
-def _prune_request_logs() -> None:
+def _prune_request_logs(retention_days: int | None = None) -> int:
     """按保留期清理请求日志（滚动删除最旧的），顺手清理侧表。
 
     旁路操作：任何失败都不能影响写入本身（更不能影响转发）。
+    返回真正删除的行数；``0 = 永久保留`` 时跳过时间清理，但侧表上限照常执行。
     """
-    cutoff = int(time.time()) - _REQUEST_LOG_RETAIN_DAYS * 86400
-    try:
-        execute('DELETE FROM request_logs WHERE ts < ?', (cutoff,))
-    except Exception:  # noqa: BLE001
-        pass
+    days = (_request_log_retention_days() if retention_days is None
+            else max(0, int(retention_days)))
+    removed = 0
+    if days > 0:
+        try:
+            removed = prune_older_than(
+                'request_logs', int(time.time()) - days * 86400)
+        except Exception:  # noqa: BLE001
+            pass
     _prune_side_tables()
+    return removed
 
 
 def add_request_log(**fields: object) -> None:
@@ -1535,14 +1656,15 @@ def add_request_log(**fields: object) -> None:
                               fields.get('ts'))
     execute(
         'INSERT INTO request_logs(ts, key_id, ip, model, mapped_model, status, '
-        'prompt_tokens, completion_tokens, latency_ms, first_token_ms, ua, error, '
+        'prompt_tokens, completion_tokens, latency_ms, first_token_ms, first_frame_ms, ua, error, '
         'stream, credit, realm, account, cache_hit_tokens, cache_miss_tokens, '
         'cache_write_tokens, effort, channel, cost, account_expected) '
-        'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         (fields.get('ts'), fields.get('key_id'), fields.get('ip'),
          fields.get('model'), fields.get('mapped_model'), fields.get('status'),
          fields.get('prompt_tokens'), fields.get('completion_tokens'),
-         fields.get('latency_ms'), fields.get('first_token_ms'), fields.get('ua'),
+         fields.get('latency_ms'), fields.get('first_token_ms'),
+         fields.get('first_frame_ms'), fields.get('ua'),
          fields.get('error'), fields.get('stream'), fields.get('credit'),
          fields.get('realm'), fields.get('account'), fields.get('cache_hit_tokens'),
          fields.get('cache_miss_tokens'), fields.get('cache_write_tokens'),
@@ -1559,10 +1681,19 @@ def add_request_log(**fields: object) -> None:
 # 上游日志的时间戳是「请求结束」时刻，与本端 `request_logs.ts` 同义（也在
 # 请求结束时取的 `int(time.time())`），所以能直接比。实测两者相差 < 1 秒
 # （RTT + 双方时钟），窗口给 3 秒覆盖慢链路与时钟漂移。
+# 它只管「窗口里挑哪条」；窗口够不着的情形见 _ACCOUNT_LAG_WINDOW。
 _ACCOUNT_MATCH_WINDOW = 3
 
+# 面板这边流收尾晚于上游时（客户端迟迟不读完流），请求行落在 ±3 秒窗口之外，
+# 最多往后找这么多秒。实测 4276 对真实配对里 96% 相差不到 1 秒，约 0.4% 超过
+# 3 秒，最远的 46 秒。这个窗口只决定往后找多久，真正认请求的是 token 数与开始时刻。
+_ACCOUNT_LAG_WINDOW = 120
 
-def _pick_account_row(rows, total_ms):
+# 开始时刻的容差（秒）：两边的秒级时间戳各自截断了不到 1 秒。
+_START_SLACK = 2.5
+
+
+def _pick_account_row(rows, total_ms, tok: int | None = None):
     """从候选行里挑出唯一最可能的一条；不确定就返回 None。
 
     原先的规则是「时间距离最近者，等距就放弃」。放弃本身是对的（v2.11.10 修
@@ -1581,9 +1712,19 @@ def _pick_account_row(rows, total_ms):
 
     `rows` 已按 (distance, id) 排序。并列的候选可能多于两条，因此要把整个
     并列集合纳入比较，而不是只看前两条。
+
+    `tok` 是上游行里的 completion tokens（有则传），比耗时更硬：两条并发请求各自
+    的耗时也可以相等，token 数却几乎不会。所以先只在 token 数相等的行里挑；没有
+    相等的时只剩「用量未知」（0/NULL）的行可以照旧猜——token 数不同且非零的行
+    一定是别的请求，不能碰。
     """
     if not rows:
         return None
+    if tok:
+        same = [r for r in rows if r['completion_tokens'] == tok]
+        rows = same or [r for r in rows if not r['completion_tokens']]
+        if not rows:
+            return None
     best = rows[0]
     if len(rows) == 1:
         return best
@@ -1606,13 +1747,70 @@ def _pick_account_row(rows, total_ms):
     return scored[0][1]
 
 
+def _account_candidates(conn: sqlite3.Connection, ts: int, model: str, *,
+                        no_account: bool = False) -> list[sqlite3.Row]:
+    """某个上游事件的候选请求行：±3 秒、同模型、本该有账号、还没被事件占用。
+
+    按 (距离, id) 排序。回填（`attach_request_accounts`）与无账号标记
+    （`mark_no_account_requests`）共用这一条候选规则，两种事件看到的「这是谁的
+    请求」因此是同一批行；差别只在 `no_account` 多收紧的两条，见那边的说明。
+    """
+    return conn.execute(
+        'SELECT r.id, r.account, r.latency_ms, r.completion_tokens, ABS(r.ts - ?) AS distance '
+        'FROM request_logs r '
+        'WHERE COALESCE(r.account_expected, 1) = 1 '
+        '  AND r.ts BETWEEN ? AND ? AND (r.mapped_model = ? OR r.model = ?) '
+        + ('  AND r.account IS NULL AND COALESCE(r.status, 0) <> 200 '
+           if no_account else '')
+        # 已由事件明确关联的行不再占新事件的候选；消费检查仍阻止重放。
+        # 未建立关联的历史已填行保留，保护升级首次采集不串填。
+        + '  AND NOT EXISTS (SELECT 1 FROM request_account_matches a '
+          '                  WHERE a.request_log_id = r.id) '
+        # 并列候选可能超过 2 条（同一秒 3 条并发），取够再消歧。
+        'ORDER BY distance, r.id LIMIT 8',
+        (ts, ts - _ACCOUNT_MATCH_WINDOW, ts + _ACCOUNT_MATCH_WINDOW, model, model),
+    ).fetchall()
+
+
+def _lagging_row(conn: sqlite3.Connection, ts: int, model: str, tok: int,
+                 total_ms: object) -> sqlite3.Row | None:
+    """窗口之外、token 数相等的唯一一条请求行；找不到或有歧义返回 None。
+
+    面板 `request_logs.ts` 记的是面板这边流结束的时刻，客户端读得慢时会比上游
+    日志的结束时刻晚几秒，±3 秒窗口够不着。token 数相等已经是很强的证据，再加
+    开始时刻（上游 = 结束 − total，本端 = ts − latency）作旁证，排除 token 数撞巧
+    的别的请求。只认还没回填、也没被事件占用的行。
+    """
+    if not isinstance(total_ms, int) or isinstance(total_ms, bool) or total_ms <= 0:
+        return None
+    start = ts - total_ms / 1000
+    rows = conn.execute(
+        'SELECT r.id, r.account, r.latency_ms, r.ts, r.completion_tokens '
+        'FROM request_logs r '
+        'WHERE COALESCE(r.account_expected, 1) = 1 AND r.account IS NULL '
+        '  AND r.completion_tokens = ? '
+        '  AND r.ts BETWEEN ? AND ? AND (r.mapped_model = ? OR r.model = ?) '
+        # 开始时刻（本端 = ts − latency）与上游对得上：token 数撞巧的别的请求过不了这一条
+        '  AND r.ts - COALESCE(r.latency_ms, 0) / 1000.0 BETWEEN ? AND ? '
+        '  AND NOT EXISTS (SELECT 1 FROM request_account_matches a '
+        '                  WHERE a.request_log_id = r.id) '
+        'ORDER BY ABS(r.ts - ?), r.id LIMIT 2',
+        (tok, ts - _ACCOUNT_MATCH_WINDOW, ts + _ACCOUNT_LAG_WINDOW, model, model,
+         start - _START_SLACK, start + _START_SLACK, ts),
+    ).fetchall()
+    return rows[0] if len(rows) == 1 else None
+
+
 def attach_request_accounts(entries: Iterable[dict]) -> int:
     """把从上游日志采集到的账号回填到对应的请求日志行（issue #69）。返回回填条数。
 
     entries 形如 `[{'ts': 结束时刻(epoch 秒), 'model': 上游侧模型名,
-    'account': '昵称(uid8)'}]`。
+    'account': '昵称(uid8)'}]`，另可带 `'total_ms'`（总耗时）与 `'tok'`
+    （completion tokens）。
 
-    匹配规则：**同模型 + 时间最接近 + 尚未回填 + 事件尚未消费**。
+    匹配规则：**同模型 + 时间最接近 + 尚未回填 + 事件尚未消费**；上游行带
+    token 数时先只在 completion_tokens 相等的行里挑（`_pick_account_row`），
+    窗口里没有相等的再往后找收尾晚了几秒的那一行（`_lagging_row`）。
 
     两端时刻只有秒级精度，就近匹配仍是启发式。最近候选等距时留空，不能猜。
     事件消费与回填在同一事务里提交：重复 tail、重启和并发采集都不能把一条日志
@@ -1648,24 +1846,16 @@ def attach_request_accounts(entries: Iterable[dict]) -> int:
                                     (event_id,)).fetchone():
                         conn.rollback()
                         continue
-                    rows = conn.execute(
-                        'SELECT r.id, r.account, r.latency_ms, ABS(r.ts - ?) AS distance '
-                        'FROM request_logs r '
-                        'WHERE COALESCE(r.account_expected, 1) = 1 '
-                        '  AND r.ts BETWEEN ? AND ? AND (r.mapped_model = ? OR r.model = ?) '
-                        # 已由事件明确关联的行不再占新事件的候选；消费检查仍阻止重放。
-                        # 未建立关联的历史已填行保留，保护升级首次采集不串填。
-                        '  AND NOT EXISTS (SELECT 1 FROM request_account_matches a '
-                        '                  WHERE a.request_log_id = r.id) '
-                        # 并列候选可能超过 2 条（同一秒 3 条并发），取够再消歧。
-                        'ORDER BY distance, r.id LIMIT 8',
-                        (ts, ts - _ACCOUNT_MATCH_WINDOW, ts + _ACCOUNT_MATCH_WINDOW,
-                         model, model),
-                    ).fetchall()
-                    if not rows:
-                        conn.rollback()
-                        continue
-                    row = _pick_account_row(rows, e.get('total_ms'))
+                    tok = e.get('tok')
+                    tok = tok if isinstance(tok, int) and not isinstance(tok, bool) and tok > 0 else None
+                    row = _pick_account_row(_account_candidates(conn, ts, model),
+                                            e.get('total_ms'), tok)
+                    # 窗口里没有 token 数相等的行：面板这边收尾晚了几秒的话，真正的
+                    # 行在窗口之外。
+                    if tok and (row is None or row['completion_tokens'] != tok):
+                        lagging = _lagging_row(conn, ts, model, tok, e.get('total_ms'))
+                        if lagging is not None:
+                            row = lagging
                     if row is None:
                         conn.rollback()
                         continue
@@ -1688,6 +1878,60 @@ def attach_request_accounts(entries: Iterable[dict]) -> int:
             # 回填是旁路：任何异常都不能影响采集循环的其余部分
             continue
     return filled
+
+
+def mark_no_account_requests(entries: Iterable[dict]) -> int:
+    """把上游记为「没选出账号」的请求行标成不需要回填。返回标记条数。
+
+    entries 形如 `[{'ts': 结束时刻, 'model': 上游侧模型名, 'total_ms': 可选}]`，
+    来自账号列为 `-` 的上游请求行（`accountlog.parse_no_account_lines`）：池里没有
+    可用账号，请求没发出去就被拒了。这类行永远等不到账号，不处理有两个后果：
+
+      · 顶部提示一直亮着「存在超过 60 秒仍未回填账号的近期请求」；
+      · 它以「未回填」的身份参与就近匹配，把邻行真正的账号抢过来。
+
+    匹配规则与回填完全一致（同模型、±3 秒、最近者、并列按耗时消歧），只多两条
+    收紧，方向都是「宁可漏标，不可标错」：只认还没回填的行；不认 200 行——成功的
+    请求一定经过了账号，上游不会把它记成 `-`，200 行却还没回填只说明它的事件
+    还没处理到。
+
+    不写 `request_account_matches`：标记本身就让这一行退出候选（`account_expected`
+    不再是 1），事件不需要消费记录来防重放。
+    """
+    marked = 0
+    for e in entries:
+        ts = e.get('ts')
+        # 与 attach_request_accounts 同样的防御：bool 是 int 的子类。
+        if not isinstance(ts, int) or isinstance(ts, bool):
+            continue
+        model = _clean(e.get('model'), 128)
+        # 模型名为空时不能匹配，理由同回填：会命中模型列也为空的无关行。
+        if not model:
+            continue
+        try:
+            with _lock:
+                rows = _account_candidates(connect(), ts, model, no_account=True)
+                row = _pick_account_row(rows, e.get('total_ms'))
+                if row is None:
+                    continue
+                conn = connect()
+                try:
+                    # WHERE 重复候选条件：只落在「仍未回填且本该有账号」的行上。
+                    marked += max(conn.execute(
+                        'UPDATE request_logs SET account_expected = 0 '
+                        'WHERE id = ? AND account IS NULL '
+                        'AND COALESCE(account_expected, 1) = 1',
+                        (row['id'],)).rowcount, 0)
+                    conn.commit()
+                except Exception:
+                    # 同 execute()：抛错时 sqlite3 不会自动结束隐式事务，连接上
+                    # 会留着写锁，之后所有写操作都变成 "database is locked"。
+                    conn.rollback()
+                    raise
+        except Exception:  # noqa: BLE001
+            # 与回填同口径：旁路，任何异常都不能影响采集循环的其余部分
+            continue
+    return marked
 
 
 def add_ip_access_log(ip: object, path: object, blocked: bool, ua: object,

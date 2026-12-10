@@ -37,7 +37,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, db, iputil, keysvc, upstreamsvc
 from ..routers.security import get_config as get_security_config
-from ..services import tap as tap_svc
+from ..services import grouppool, tap as tap_svc, upstreamtimeout
 # responses 只为复用推理凭据的编解码（`_encode_credential` / `_decode_credential`）：
 # Anthropic 的 `signature` 与 Responses 的 `encrypted_content` 语义完全相同——
 # 都是「客户端原样搬来搬去的不透明串」，两边编解码必须一致，否则同一轮对话在
@@ -1045,7 +1045,7 @@ async def messages(request: Request):
 
     if not stream:
         try:
-            async with config.http_client(config.UPSTREAM_TIMEOUT, connect=5) as client:
+            async with grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5) as client:
                 resp = await client.post(url, json=payload,
                                          headers=up_headers)
             latency = int((time.time() - started) * 1000)
@@ -1061,7 +1061,7 @@ async def messages(request: Request):
                 key, ip, model, mapped or '', resp.status_code,
                 _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
                 latency, ua, None if resp.status_code < 400 else str(data)[:500], False,
-                usage=usage, effort=effort,
+                usage=usage, effort=effort, account=gateway._response_account(resp),
             )
             # 抓包：body 是 Anthropic 原形（客户端意图），payload 是转换后真正
             # 发往上游的 OpenAI 体 —— 排查「转换层吃了什么字段」要靠后者。
@@ -1112,7 +1112,7 @@ async def messages(request: Request):
             return _err(f'上游不可用：{exc}', 502, 'api_error')
 
     # ── 流式 ────────────────────────────────────────────────
-    client = config.http_client(config.UPSTREAM_TIMEOUT, connect=5)
+    client = grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5)
     try:
         req = client.build_request('POST', url, json=payload,
                                    headers=up_headers)
@@ -1125,6 +1125,7 @@ async def messages(request: Request):
         return _err(f'上游不可用：{exc}', 502, 'api_error')
 
     status_code = resp.status_code
+    picked_account = gateway._response_account(resp)
 
     # 抓包用的原始流缓冲（`pending` 会被逐行消费，存不出完整响应，同 gateway）
     raw_stream = tap_svc.RawStream()
@@ -1138,12 +1139,42 @@ async def messages(request: Request):
         translator = _StreamTranslator(model, thinking=want_thinking)
         error_text: str | None = None
         first_token_ms: int | None = None
+        # 首帧延迟：第一个**带负载的 `data:` 帧**到达时刻（不区分 role/推理/正文）。
+        # 与首字分开记，口径见 `gateway._has_data_frame` / `gateway._record`。
+        first_frame_ms: int | None = None
+        # chunk 边界可能把 `data:` 行切开，留一段残片跨块判定（见 gateway 同名注释）。
+        first_frame_buf = ''
         abort = False   # 中途出错需中止转发（缓冲超限 / 上游回 error 帧）
+        # 内容空闲看门狗（issue #485）：按「距上一个数据帧」计时，保活帧
+        # （SSE 注释）不续命。按数据帧而不是按正文 delta，是为了别误杀
+        # 长时间只有 tool_calls 增量的合法流。
+        # 断开后走下面既有的 error 事件收尾（发在 message_stop 之前）。
+        idle_limit = config.STREAM_IDLE_TIMEOUT
+        last_activity_at = time.monotonic()
 
         try:
             async for chunk in resp.aiter_bytes():
+                if await request.is_disconnected():
+                    error_text = 'client disconnected'
+                    abort = True
+                    break
                 piece = chunk.decode('utf-8', errors='ignore')
                 raw_stream.feed(piece)
+                # 首帧打点：只记一次；与 last_activity_at 是两个独立变量，
+                # 一个记首次到达、一个记最近活跃，互不覆盖。
+                if first_frame_ms is None:
+                    first_frame_buf += piece
+                    if gateway._has_data_frame(first_frame_buf):
+                        first_frame_ms = int((time.time() - started) * 1000)
+                        first_frame_buf = ''
+                    elif '\n' in first_frame_buf:
+                        first_frame_buf = first_frame_buf.rsplit('\n', 1)[1]
+                if 'data:' in piece:
+                    last_activity_at = time.monotonic()
+                if idle_limit > 0 and time.monotonic() - last_activity_at > idle_limit:
+                    error_text = 'upstream idle for %ds without content' % idle_limit
+                    abort = True
+                    break
                 pending += piece
 
                 if status_code >= 400:
@@ -1246,7 +1277,8 @@ async def messages(request: Request):
                 key, ip, model, mapped or '', status_code,
                 _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
                 latency, ua, error_text, True,
-                usage=usage, first_token=first_token_ms, effort=effort,
+                usage=usage, first_token=first_token_ms, first_frame=first_frame_ms,
+                effort=effort, account=picked_account,
             )
             tap_svc.capture(
                 body=client_body, headers=request.headers.items(), key=key, ua=ua,

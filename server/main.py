@@ -8,25 +8,27 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.staticfiles import NotModifiedResponse
 from starlette.exceptions import HTTPException as _StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 
 import json
 import logging
 
-from . import config, db, inflight, redpacket, security
+from . import config, db, inflight, logsetup, redpacket, security, staticmime
 from .iputil import client_ip
 from .stdio_utf8 import force_utf8_stdio
 from .routers import (
-    accounts, accountrisk as accountrisk_router, anthropic, auth, balance, gateway, keys, logs, models,
+    accounts, accountrisk as accountrisk_router, anthropic, auth, balance, gateway, keys, logs,
+    maintenance, models,
     playground,
     pgsync as pgsync_router, redpackets, responses, security as security_router,
     proxies, settings, stats, system, tap as tap_router, tokens, upstreams,
     watchdog as watchdog_router,
 )
 from .services import (
-    accountlog, accountrisk, autoupdate, cooling, dailyplan, gatewaycors, modelrecovery, pgsync,
-    renew, tasklog, taskrun, watchdog,
+    accountlog, accountrisk, autoupdate, cooling, dailyplan, dbmaintenance, gatewaycors,
+    modelrecovery, pgsync, renew, speedhealth, tasklog, taskrun, watchdog,
 )
 
 # 最早时刻把标准输出/错误钉成 UTF-8：Windows 中文区域默认按 cp936 编码，日志里
@@ -34,11 +36,34 @@ from .services import (
 # 那次崩溃同源（issue #147），只是触发条件更少。
 force_utf8_stdio()
 
+# 静态产物必须按标准 MIME 下发：Windows 注册表可能把 .js/.mjs 映射成
+# text/plain，浏览器会拒绝执行并白屏（PR #506）。放在任何静态响应之前。
+staticmime.install()
+
 logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # uvicorn 的 logging 配置在 lifespan 之前已完成，此时改才不会被 dictConfig
+    # 重置（见 logsetup.configure_access_log 的说明）。
+    logsetup.configure_access_log()
+    try:
+        _start_services()
+    except Exception as exc:
+        # 主动接管启动异常：先把根因与修法打清楚，再让 Starlette 干净退出。
+        # 不接管的话它会把几十层 merged_lifespan / __aenter__ 框架栈刷满屏，
+        # 真正有用的信息反而被淹没（一次权限故障实测 350 行里 96 行是框架栈）。
+        # 打印精简说明后直接退出：`raise SystemExit` 仍会让 Starlette 打一遍
+        # 完整 traceback（实测 150 行框架栈），见 exit_on_startup_failure 的说明。
+        logsetup.exit_on_startup_failure(exc)
+    try:
+        yield
+    finally:
+        await _stop_services()
+
+
+def _start_services() -> None:
     config.ensure_dirs()
     db.connect()
     security.load_users()  # 首次启动会自动生成管理员并打印一次密码
@@ -60,6 +85,10 @@ async def lifespan(app: FastAPI):
     tasklog.start_collector()
     accountrisk.initialize()
     accountrisk.start()
+    # 数据库周期维护（issue #492）：启动跑一次、之后每 6 小时跑一次。放在
+    # accountrisk.initialize() 之后，确保 account_risk_events 已建表、首轮就能
+    # 清理到它；清理与抓包开关无关，WAL 也会在清理后 TRUNCATE。
+    dbmaintenance.start_scheduler()
     # 定时领奖（成长任务里幂等的那一半）：只把已完成任务的奖励领回来，不伪造
     # 任何活跃上报，因此可以安全地到点自动跑。点亮那半只允许手动（见 taskrun）
     taskrun.start_scheduler()
@@ -70,6 +99,7 @@ async def lifespan(app: FastAPI):
     # 定时冷却变成永久停用（见 services/cooling.py）。
     cooling.start_scheduler()
     modelrecovery.start_scheduler()
+    speedhealth.start_scheduler()
     # 每日任务计划（签到 / 领奖 / 做任务）：管理端自己的调度器，把「一键」动作
     # 做成每天到点自动跑。默认全部关闭，由用户在账号页显式开启（full 有风控风险）。
     dailyplan.start_scheduler()
@@ -85,23 +115,25 @@ async def lifespan(app: FastAPI):
     # 自动更新：按「设置 → 更新」里的开关与时间窗定时检测并执行一键更新。
     # 默认关闭；真正的更新仍走 updater.start_update（与按钮同一条路）。
     autoupdate.start_scheduler()
-    try:
-        yield
-    finally:
-        tasklog.stop_collector()
-        accountrisk.stop()
-        taskrun.stop_scheduler()
-        renew.stop_scheduler()
-        cooling.stop_scheduler()
-        modelrecovery.stop_scheduler()
-        dailyplan.stop_scheduler()
-        accountlog.stop_collector()
-        pgsync.stop_scheduler()
-        watchdog.stop_scheduler()
-        autoupdate.stop_scheduler()
-        # 出站客户端是共享的（issue #144：Windows 上每次新建要 ~1 秒），
-        # 退出时统一关掉，别把连接池与 SSL 上下文丢在原地。
-        await config.close_clients()
+
+
+async def _stop_services() -> None:
+    dbmaintenance.stop_scheduler()
+    tasklog.stop_collector()
+    accountrisk.stop()
+    taskrun.stop_scheduler()
+    renew.stop_scheduler()
+    cooling.stop_scheduler()
+    modelrecovery.stop_scheduler()
+    speedhealth.stop_scheduler()
+    dailyplan.stop_scheduler()
+    accountlog.stop_collector()
+    pgsync.stop_scheduler()
+    watchdog.stop_scheduler()
+    autoupdate.stop_scheduler()
+    # 出站客户端是共享的（issue #144：Windows 上每次新建要 ~1 秒），
+    # 退出时统一关掉，别把连接池与 SSL 上下文丢在原地。
+    await config.close_clients()
 
 
 def _warn_weak_upstream_key() -> None:
@@ -150,7 +182,7 @@ def _warn_if_exposed() -> None:
 
 app = FastAPI(
     title='WorkBuddy Manager',
-    version='2.11.21',
+    version='2.12.4',
     lifespan=lifespan,
     # 生产环境默认关闭交互式文档与 OpenAPI 描述：
     # 它们会把管理接口全貌（路径、参数、结构）暴露给任何未认证访问者，
@@ -555,6 +587,8 @@ app.include_router(settings.router)
 app.include_router(proxies.router)
 # PostgreSQL 异地备份：把本地数据镜像出去、需要时拉回来（见 services/pgsync）
 app.include_router(pgsync_router.router)
+# 数据库维护（issue #492 第二步）：查看库/WAL 大小与行数、VACUUM INTO 压缩
+app.include_router(maintenance.router)
 app.include_router(watchdog_router.router)
 # 多上游（账号池分组）：密钥绑定上游 = 请求走那个池，见 upstreamsvc
 app.include_router(upstreams.router)
@@ -754,6 +788,21 @@ async def _json_http_error(request: Request, exc: _StarletteHTTPException) -> JS
 
 
 if config.STATIC_DIR.is_dir():
+    html_files = StaticFiles(directory=str(config.STATIC_DIR))
+
+    def _html_response(path: Path, request: Request):
+        # FileResponse emits validators but does not evaluate conditional requests.
+        # Reuse StaticFiles so unchanged HTML returns 304 without a response body.
+        response = html_files.file_response(path, path.stat(), request.scope)
+        # Starlette 1.3 handles weak/list ETags but not the wildcard form. `*`
+        # means "the representation exists"; a matching HTML file is therefore
+        # not modified for conditional GET purposes.
+        if response.status_code == 200:
+            inm = request.headers.get('if-none-match', '')
+            if any(tag.strip() == '*' for tag in inm.split(',')):
+                return NotModifiedResponse(response.headers)
+        return response
+
     app.mount('/_next', StaticFiles(directory=str(config.STATIC_DIR / '_next')), name='next-assets')
     if (config.STATIC_DIR / 'favicon.ico').exists():
         @app.get('/favicon.ico', include_in_schema=False)
@@ -761,8 +810,8 @@ if config.STATIC_DIR.is_dir():
             return FileResponse(config.STATIC_DIR / 'favicon.ico')
 
     @app.get('/', include_in_schema=False)
-    def index() -> FileResponse:
-        return FileResponse(config.STATIC_DIR / 'index.html')
+    def index(request: Request):
+        return _html_response(config.STATIC_DIR / 'index.html', request)
 
     @app.get('/{full_path:path}', include_in_schema=False)
     def spa(full_path: str, request: Request):
@@ -791,10 +840,12 @@ if config.STATIC_DIR.is_dir():
                 return RedirectResponse(f'{config.BASE_PATH}{page}', status_code=302)
         target = _safe_static_path(full_path)
         if target is not None:
+            if target.suffix.lower() == '.html':
+                return _html_response(target, request)
             return FileResponse(target)
         index_candidate = _safe_static_path(f'{full_path}/index.html')
         if index_candidate is not None:
-            return FileResponse(index_candidate)
+            return _html_response(index_candidate, request)
         not_found = config.STATIC_DIR / '404.html'
         if not_found.is_file():
             return FileResponse(not_found, status_code=404)

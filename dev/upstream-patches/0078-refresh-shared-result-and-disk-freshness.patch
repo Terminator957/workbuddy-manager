@@ -1,0 +1,160 @@
+diff --git a/internal/upstream/client.go b/internal/upstream/client.go
+index eb97538..33ffbd1 100644
+--- a/internal/upstream/client.go
++++ b/internal/upstream/client.go
+@@ -1136,8 +1136,12 @@ const refreshTokenExpiresInMax = 10 * 365 * 24 * time.Hour
+ 
+ // refreshFlight 一个在途刷新的共享票据：等待方在 done 关闭后读 err 即得首发结果。
+ type refreshFlight struct {
+-	done chan struct{}
+-	err  error
++	done         chan struct{}
++	err          error
++	accessToken  string
++	refreshToken string
++	expiresAt    int64
++	domain       string
+ }
+ 
+ // RefreshToken 刷新 access token；成功时更新 a 的字段（缺省值保留旧值），
+@@ -1157,6 +1161,9 @@ type refreshFlight struct {
+ //   - 写回前重新校验快照一致性：若锁外期间另一 goroutine 已完成刷新（refreshToken
+ //     已变），本次结果直接采用（新 token 已生效），不再重复写回。
+ func (c *Client) RefreshToken(a *auth.Auth) error {
++	a.Lock()
++	initialRT := a.RefreshToken
++	a.Unlock()
+ 	key := a.UID
+ 	if key == "" {
+ 		// 无 UID 的临时 auth：退化为按对象指针去重，仍保证同一对象串行。
+@@ -1169,6 +1176,16 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
+ 	if f, ok := c.refreshInFlight[key]; ok {
+ 		c.refreshMu.Unlock()
+ 		<-f.done
++		if f.err == nil {
++			a.Lock()
++			// A distinct Auth for the same UID must receive the shared result too.
++			// Do not overwrite a token already advanced by another operation.
++			if a.RefreshToken == initialRT {
++				a.AccessToken, a.RefreshToken = f.accessToken, f.refreshToken
++				a.ExpiresAt, a.Domain = f.expiresAt, f.domain
++			}
++			a.Unlock()
++		}
+ 		return f.err
+ 	}
+ 	f := &refreshFlight{done: make(chan struct{})}
+@@ -1177,11 +1194,17 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
+ 
+ 	err := c.refreshTokenOnce(a)
+ 
++	if err == nil {
++		a.Lock()
++		f.accessToken, f.refreshToken = a.AccessToken, a.RefreshToken
++		f.expiresAt, f.domain = a.ExpiresAt, a.Domain
++		a.Unlock()
++	}
+ 	c.refreshMu.Lock()
+-	delete(c.refreshInFlight, key)
+-	c.refreshMu.Unlock()
+ 	f.err = err
+ 	close(f.done)
++	delete(c.refreshInFlight, key)
++	c.refreshMu.Unlock()
+ 	return err
+ }
+ 
+@@ -1206,7 +1229,7 @@ func isRefreshSessionDead(err error) bool {
+ }
+ 
+ // adoptNewerTokensFromDisk 从 a.FilePath 回读 auth 文件；若磁盘上的 refreshToken
+-// 与内存快照不同（= 别的进程已刷新写回），采纳磁盘值到 a 并返回 true。
++// 与内存不同且有效期更新、UID 相同，才采纳磁盘值到 a 并返回 true。
+ // 读失败/解析失败/无 FilePath 一律返回 false（保持内存态，不误伤）。
+ func adoptNewerTokensFromDisk(a *auth.Auth) bool {
+ 	if a == nil || a.FilePath == "" {
+@@ -1217,11 +1240,11 @@ func adoptNewerTokensFromDisk(a *auth.Auth) bool {
+ 		return false
+ 	}
+ 	disk, err := auth.Parse(raw)
+-	if err != nil || disk.RefreshToken == "" {
++	if err != nil || disk.RefreshToken == "" || disk.AccessToken == "" || disk.UID != a.UID {
+ 		return false
+ 	}
+ 	a.Lock()
+-	changed := disk.RefreshToken != a.RefreshToken
++	changed := disk.RefreshToken != a.RefreshToken && disk.ExpiresAt > a.ExpiresAt
+ 	if changed {
+ 		a.AccessToken = disk.AccessToken
+ 		a.RefreshToken = disk.RefreshToken
+diff --git a/internal/upstream/refresh_shared_result_test.go b/internal/upstream/refresh_shared_result_test.go
+new file mode 100644
+index 0000000..7af2086
+--- /dev/null
++++ b/internal/upstream/refresh_shared_result_test.go
+@@ -0,0 +1,65 @@
++package upstream
++
++import (
++	"net/http"
++	"os"
++	"path/filepath"
++	"strconv"
++	"sync/atomic"
++	"testing"
++	"time"
++	"workbuddy2api/internal/auth"
++)
++
++func TestRefreshSingleFlightCopiesResultToDistinctAuth(t *testing.T) {
++	entered, release := make(chan struct{}), make(chan struct{})
++	var calls atomic.Int32
++	c := testClient(func(r *http.Request) (*http.Response, error) {
++		if calls.Add(1) == 1 {
++			close(entered)
++		}
++		<-release
++		return jsonResp(200, `{"code":0,"data":{"accessToken":"fixture-new-at","refreshToken":"fixture-new-rt","expiresIn":3600}}`), nil
++	})
++	a := &auth.Auth{UID: "fixture-user", AccessToken: "fixture-old-at", RefreshToken: "fixture-old-rt", ExpiresAt: 1}
++	b := &auth.Auth{UID: "fixture-user", AccessToken: "fixture-old-at", RefreshToken: "fixture-old-rt", ExpiresAt: 1}
++	done := make(chan error, 1)
++	go func() { done <- c.RefreshToken(a) }()
++	<-entered
++	timer := time.AfterFunc(100*time.Millisecond, func() { close(release) })
++	defer timer.Stop()
++	if err := c.RefreshToken(b); err != nil {
++		t.Fatal(err)
++	}
++	if err := <-done; err != nil {
++		t.Fatal(err)
++	}
++	if calls.Load() != 1 {
++		t.Fatalf("refresh calls=%d", calls.Load())
++	}
++	if b.AccessToken != a.AccessToken || b.RefreshToken != a.RefreshToken || b.ExpiresAt != a.ExpiresAt {
++		t.Fatal("waiting auth did not receive refreshed result")
++	}
++}
++
++func TestAdoptDiskRejectsOlderOrOtherAccount(t *testing.T) {
++	for _, tc := range []struct {
++		name, uid string
++		expires   int64
++	}{{"older", "fixture-user", 50}, {"equal", "fixture-user", 100}, {"other", "different-user", 200}} {
++		t.Run(tc.name, func(t *testing.T) {
++			path := filepath.Join(t.TempDir(), "auth.json")
++			raw := []byte(`{"account":{"uid":"` + tc.uid + `"},"auth":{"accessToken":"fixture-disk-at","refreshToken":"fixture-disk-rt","expiresAt":` + strconv.FormatInt(tc.expires, 10) + `}}`)
++			if err := os.WriteFile(path, raw, 0600); err != nil {
++				t.Fatal(err)
++			}
++			a := &auth.Auth{UID: "fixture-user", AccessToken: "fixture-at", RefreshToken: "fixture-rt", ExpiresAt: 100, FilePath: path}
++			if adoptNewerTokensFromDisk(a) {
++				t.Fatal("must not adopt stale or foreign disk tokens")
++			}
++			if a.RefreshToken != "fixture-rt" {
++				t.Fatal("in-memory tokens changed")
++			}
++		})
++	}
++}
