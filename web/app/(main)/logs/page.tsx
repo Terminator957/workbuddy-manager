@@ -568,7 +568,7 @@ export default function LogsPage() {
           <div className="space-y-1.5">
             <Label className="text-[11px] text-muted-foreground">{t('logs.filterAccount')}</Label>
             <Select value={account} onValueChange={(v) => { setAccount(v); setPage(1); }}>
-              <SelectTrigger className="bg-background" aria-label={t('logs.filterAccount')}><SelectValue /></SelectTrigger>
+              <SelectTrigger className="w-full min-w-0 bg-background" aria-label={t('logs.filterAccount')}><SelectValue /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">{t('logs.allAccounts')}</SelectItem>
                 <SelectItem value={ACCOUNT_NONE}>{t('logs.accountNone')}</SelectItem>

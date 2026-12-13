@@ -72,6 +72,9 @@ try:
                 page.set_viewport_size({'width':width,'height':1000})
                 page.wait_for_timeout(300)
                 assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), path
+                if path == 'logs':
+                    trigger=page.get_by_role('combobox',name='账号',exact=True)
+                    assert trigger.evaluate('(e) => e.getBoundingClientRect().right <= e.parentElement.getBoundingClientRect().right + 1'), 'account filter must not overlap adjacent controls'
                 page.screenshot(path=str(shots/f'{path}-{width}.png'),full_page=True)
             page.set_viewport_size({'width':1440,'height':1000})
         assert not errors,errors

@@ -446,6 +446,6 @@ sudo bash /opt/workbuddy-manager/backups/merge-v2124-20261210-retry1/rollback.sh
 - 合入 Anthropic 工具错误标记、交错 thinking 边界、top_k 与 content_filter 语义；Responses strict、响应参数回显、response.in_progress 事件及 content_filter 不完整状态。保持三个入口强制 `store:false`，不回显客户端的 store:true。
 - 官方 0075 修复不支持 input_audio/video 等内容导致整个池轮转、最终 503 的问题。本维护版同时补齐分组直接转发：HTTP 400 和首帧 SSE 的 unsupported content type 均一次上游调用后返回 400，保留原错误，不刷新、换路径、换账号或计入健康失败。回归先复现四种分支失败，再验证修复；其它 11101 不泛化。
 - 四项原维护补丁顺延到 0076–0079，内容无改动；新官方干净源码上完整 79 补丁应用及再应用识别通过，重新打包 Fork 源码载体。Go 全量测试/构建、上游脚本 32 项和前端 22 个测试入口、静态导出通过。
-- 新增 `dev/verify_account_activity_ui.py`，用本地隔离 API 夹具及无头 Chrome 验证备注/无备注、日志筛选、长期未活动仍在线、无成功记录不误标，以及 1440px/390px 渲染。未新增浏览器依赖。
+- 新增 `dev/verify_account_activity_ui.py`，用本地隔离 API 夹具及无头 Chrome 验证备注/无备注、日志筛选、长期未活动仍在线、无成功记录不误标，以及 1440px/390px 渲染。未新增浏览器依赖。 日志账号筛选在加入备注后原先会超出窄屏网格，已限制控件宽度，并增加相邻控件不重叠的真实渲染回归。
 
 生产升级继续使用维护镜像，在线备份数据库、两套 Compose、上游及代理配置，保留旧 v2.12.4 镜像和独立回滚。生产验收结果记于下节。
