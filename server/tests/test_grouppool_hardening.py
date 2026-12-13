@@ -22,6 +22,13 @@ class FailureClassificationTest(unittest.TestCase):
         self.assertFalse(rt.disabled, '渠道校验不能永久禁用账号')
         self.assertEqual(rt.err_total, 0)
 
+    def test_unsupported_content_is_not_account_health_failure(self) -> None:
+        verdict = grouppool._classify_failure('g', 'u', 'm', 400, '11101',
+                                            'unsupported content type: video_data')
+        self.assertEqual(verdict, 'client_error')
+        self.assertEqual(grouppool._runtime_for('g', 'u').err_total, 0)
+        self.assertFalse(grouppool._unsupported_content('11101 Unmarshal chat params failed'))
+
     def test_console_11102_does_not_poison_model(self) -> None:
         verdict = grouppool._classify_failure(
             'g', 'u', 'm', 400, '11102', 'service info not found',

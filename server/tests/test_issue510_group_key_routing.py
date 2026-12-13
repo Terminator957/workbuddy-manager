@@ -576,6 +576,42 @@ class Issue510GroupKeyRoutingTest(unittest.TestCase):
         self.assertEqual(seen_other_model, {UID_IN_1, UID_IN_2})
         self.assertEqual(self.harness.default_upstream_hits, [])
 
+    def test_unsupported_content_stops_without_rotation_or_health_changes(self) -> None:
+        from server.services import grouppool
+        gid = self._create_same_instance_group('内容类型组', self.group_a_dir)
+        for uid in (UID_IN_1, UID_IN_2):
+            self._write_account(self.group_a_dir, uid)
+        key = self._create_key('unsupported-content-key', upstream_id=gid, realm='cn')
+        for stream in (False, True):
+            for status in (400, 200):
+                with self.subTest(stream=stream, status=status):
+                    grouppool.reset_state()
+                    self.harness.tencent_hits.clear()
+                    def reject(_req, _body, _path):
+                        error = {'code': 11101, 'msg': 'Parse message failed: unsupported content type: input_audio'}
+                        if status == 200:
+                            return httpx.Response(200, content=('data: ' + json.dumps(error) + '\n\n').encode(),
+                                                  headers={'content-type': 'text/event-stream'})
+                        return httpx.Response(status, json=error)
+                    for uid in (UID_IN_1, UID_IN_2):
+                        self.harness.account_behaviors[uid] = reject
+                    r = self.client.post('/v1/chat/completions', headers={'Authorization': f"Bearer {key['key']}"},
+                        json={'model': 'glm-5.2', 'messages': [{'role': 'user', 'content': 'hi'}],
+                              'stream': stream, 'store': True})
+                    self.assertEqual(r.status_code, 400, r.text)
+                    self.assertIn('unsupported_content', r.text)
+                    self.assertIn('11101', r.text)
+                    self.assertEqual(len(self.harness.tencent_hits), 1, 'no path fallback or rotation')
+                    self.assertFalse(self.harness.tencent_hits[0]['body']['store'])
+                    for runtimes in grouppool._runtime_by_group.values():
+                        for rt in runtimes.values():
+                            self.assertFalse(rt.disabled)
+                            self.assertEqual(rt.cool_until, 0)
+                            self.assertEqual(rt.model_blocks, {})
+                            self.assertEqual(rt.err_total, 0)
+                            self.assertEqual(rt.consecutive_fails, 0)
+                    self.assertEqual(self.harness.default_upstream_hits, [])
+
     def test_channel_check_stops_without_refresh_rotation_or_health_changes(self) -> None:
         from server.services import grouppool
         gid = self._create_same_instance_group('渠道组', self.group_a_dir)

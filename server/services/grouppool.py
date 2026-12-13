@@ -446,6 +446,18 @@ def _channel_rejection(raw_text: str, status: int, label: str) -> dict:
     )}
 
 
+def _unsupported_content(raw_text: str) -> bool:
+    # Match the upstream 0075 rule narrowly; other 11101 errors keep their policy.
+    return 'unsupported content type' in (raw_text or '').lower()
+
+
+def _unsupported_content_rejection(raw_text: str, label: str) -> dict:
+    return {'kind': 'no_retry', 'response': _oai_err_response(
+        raw_text, 400, err_type='invalid_request_error', code='unsupported_content',
+        account_label=label,
+    )}
+
+
 def _classify_failure(
     gkey: str,
     uid: str,
@@ -468,6 +480,8 @@ def _classify_failure(
     # 任何账号状态（上游补丁 0006/0039 的事故就是把它当封禁，整池被杀）。
     if _is_request_rejection(code_str, raw_text):
         return 'no_retry'
+    if _unsupported_content(raw_text):
+        return 'client_error'
 
     # 该账号无此模型（11102）：仅屏蔽该模型，账号对其它模型仍健康。
     # `/console` 兜底路径的 11102 只说明这条路径没有该模型，不代表账号缺模型；
@@ -931,6 +945,8 @@ class GroupPoolClient:
                     code, msg = tencent._parse_error_body(text, status_code)
                     if _is_request_rejection(code, text):
                         return _channel_rejection(text, status_code, label)
+                    if _unsupported_content(text):
+                        return _unsupported_content_rejection(text, label)
                     if status_code in (404, 405) and str(code) != '11102' and '11102' not in text and idx < len(paths) - 1:
                         idx += 1
                         continue
@@ -963,6 +979,8 @@ class GroupPoolClient:
                     s_raw = str(stream_err.get('raw') or stream_err.get('message') or '')
                     if _is_request_rejection(s_code, s_raw):
                         return _channel_rejection(f'{s_code}: {s_raw}', 502, label)
+                    if _unsupported_content(s_raw):
+                        return _unsupported_content_rejection(f'{s_code}: {s_raw}', label)
                     if stream_err.get('partial'):
                         # 已经产生内容后再换号会重复生成、重复计费；把这次失败
                         # 如实返回，不再重试。
@@ -1014,6 +1032,8 @@ class GroupPoolClient:
                 code, msg = tencent._parse_error_body(text, status_code)
                 if _is_request_rejection(code, text):
                     return _channel_rejection(text, status_code, label)
+                if _unsupported_content(text):
+                    return _unsupported_content_rejection(text, label)
                 if status_code in (404, 405) and str(code) != '11102' and '11102' not in text and idx < len(paths) - 1:
                     idx += 1
                     continue
@@ -1063,6 +1083,8 @@ class GroupPoolClient:
                 e_code, e_msg = early_err
                 if _is_request_rejection(e_code, first_text):
                     return _channel_rejection(first_text, 502, label)
+                if _unsupported_content(first_text):
+                    return _unsupported_content_rejection(first_text, label)
                 verdict = _classify_failure(gkey, uid, bare_model, 502, e_code, first_text, path=path)
                 return {
                     'kind': 'rotate' if verdict == 'client_error' else verdict,
