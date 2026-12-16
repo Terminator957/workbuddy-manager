@@ -91,6 +91,10 @@ def billing_payload(uid: str | None = None) -> dict:
             if p['end']:
                 item['CycleEndTime'] = p['end']
             accounts.append(item)
+    # 比所有积分包更早到期的资源点，既不能加进余额，也不能抢占倒计时（#534）。
+    accounts.append({'CapacityUnit': 'point', 'CycleCapacitySize': 15000,
+                     'CycleCapacityRemain': 15000, 'CycleCapacityUsed': 0,
+                     'CycleEndTime': cn_stamp(50)})
     return {'code': 0, 'data': {'Response': {'Data': {'Accounts': accounts}}}}
 
 
@@ -182,7 +186,7 @@ def write_auth(auth_dir: Path, uid: str, nickname: str) -> None:
     payload = base64.urlsafe_b64encode(
         json.dumps({'iat': int(time.time()), 'exp': exp, 'uid': uid}).encode()).decode().rstrip('=')
     (auth_dir / f'workbuddy-{uid}.json').write_text(json.dumps({
-        'account': {'uid': uid, 'enterpriseId': 'ent-demo', 'nickname': nickname},
+        'account': {'uid': uid, 'nickname': nickname},
         'auth': {'accessToken': f'{header}.{payload}.sig', 'refreshToken': 'r',
                  'expiresAt': exp, 'domain': 'copilot.tencent.com', 'realm': 'cn'},
     }, ensure_ascii=False), encoding='utf-8')
@@ -283,14 +287,23 @@ const OUT = process.env.OUT;
     if (!ok) findings.push(label + (detail ? ': ' + detail : ''));
   };
 
-  await page.goto(`${BASE}/login`, {waitUntil: 'domcontentloaded'});
+  await page.goto(`${BASE}/login`, {waitUntil: 'networkidle'});
+  await page.waitForSelector('button[type=submit]:enabled');
   await page.fill('#username', USER);
   await page.fill('#password', PASS);
-  await Promise.all([page.waitForURL(/dashboard/).catch(() => {}), page.click('button[type=submit]')]);
+  await Promise.all([page.waitForURL(/dashboard/, {waitUntil: 'networkidle'}), page.click('button[type=submit]')]);
 
   // ── 账号页 ──
   await page.goto(`${BASE}/accounts`, {waitUntil: 'load'});
   await page.waitForTimeout(3500);
+  // 新会话首次打开时的更新说明和底栏提示会遮住积分列。
+  const news = page.getByRole('dialog').filter({hasText: '本次更新'});
+  if (await news.isVisible()) {
+    await news.getByRole('button', {name: '关闭', exact: true}).first().click();
+    await news.waitFor({state: 'hidden'});
+  }
+  const tip = page.getByRole('button', {name: '知道了', exact: true});
+  if (await tip.isVisible()) await tip.click();
   const body = await page.locator('body').innerText();
   step(/天后到期/.test(body), '账号页出现「N 天后到期」倒计时');
   step(/小时后到期/.test(body), '账号页出现小时级倒计时');
@@ -401,9 +414,10 @@ const OUT = process.env.OUT;
   await page.waitForTimeout(3500);
   const dash = await page.locator('body').innerText();
   step(/最近一笔/.test(dash), '首页积分卡片出现「最近一笔 … 到期」');
-  // 卡片必须进告警色：最近一笔 4 小时后到期，属于 7 天内的紧急档，
+  // 卡片必须进告警色：最近一笔在两分钟内到期，属于 7 天内的紧急档，
   // 若还是常规紫色，说明首页没把「快过期」当成需要注意的事。
-  const creditCard = page.locator('div.rounded-\\[20px\\]').filter({hasText: '积分余额'}).first();
+  const creditCard = page.locator('div.rounded-\\[20px\\]').filter({hasText: '可用积分'}).first();
+  step((await creditCard.innerText()).includes('8,900'), '首页合计仅包含六个账号的对话积分，不计资源点');
   const cardColor = await creditCard.evaluate(el => {
     const v = el.querySelector('.tabular-nums');
     return v ? getComputedStyle(v).color : '';
