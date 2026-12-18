@@ -500,3 +500,11 @@ sudo bash /opt/workbuddy-manager/backups/merge-v2126-20261216/rollback.sh
 ```
 
 部署记录：`/home/ubuntu/wb-maintenance-20261216/deploy-result.log`。验收文档提交不改变运行版本。
+## 2026-12-18：合并官方 v2.12.7 并升级生产
+
+- 官方稳定版 `v2.12.7`（提交 `772ba1f`，北京时间 2026-12-16 发布）已通过既有受信发布公钥 SSH 签名校验；发布包摘要为 `df8f22131962d61432121990dedf67300c523a162ad6fb48dcf5623cbcea8fe7`。
+- 维护分支合并提交为 `1aeba6c`。本次上游变更包含积分单位兼容、跨 realm 负载均衡、Anthropic/Responses/Chat 的密钥 realm 绑定和 systemd 日志改进；现有渠道业务错误优先于 HTTP 401、账号池不因渠道拒绝而冷却/禁用、`store:false`、真实 IP、国际代理和 Docker 权限契约保留。
+- 从官方 `upstream-src` 干净源码重放完整 84 个补丁：80 个已应用、4 个本次应用；Go `go test ./...` 与 `go build ./...` 通过。重新打包后 Fork `upstream-src` 资产 ID `898564498`，大小 `1,003,787` 字节，回读摘要与本地产物 `3f4352afd3cfabb87b648d27812efbe98ba88ae83ae69209ab3a8c96c8a3a944` 一致。
+- 管理端目标回归测试通过：相关积分、数据库 journal、realm 路由、systemd 日志、渠道回退和强制不存储用例共 33 项通过；完整隔离测试运行 3,658 项，4 项更新器环境相关失败、1 项缺失可选测试模块，不影响本次路由/账号池变更验收。
+- 北京时间 2026-12-18 已备份 `/opt/workbuddy-manager` 数据、两份 Compose、上游 `auths/data/config.json` 及三个容器 inspect；仅重建管理端与上游，Redis 未重启。生产运行镜像为 `workbuddy-manager:local-v2.12.7-fixed` 和 `workbuddy2api:local-v2.12.7-fixed`，revision `1aeba6c`，两者 healthy，账号池启动恢复 8 个账号，国际版代理线路 `intl-xray` 正常加载。
+
