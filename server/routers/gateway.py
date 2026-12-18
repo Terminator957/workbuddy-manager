@@ -817,6 +817,15 @@ def _key_reject_code(reason: object, is_model_list: bool) -> str:
     return code if isinstance(code, str) and code else 'key_rejected'
 
 
+def pin_key_realm_model(body: object, key: dict | None) -> None:
+    """当密钥明确限定仅国内版时，为无前缀模型补 `cn:`，防止上游跨域合池越界用到国际号。"""
+    if not isinstance(body, dict) or keysvc._norm_realm((key or {}).get('realm')) != 'cn':
+        return
+    m = body.get('model')
+    if isinstance(m, str) and m.strip() and ':' not in m:
+        body['model'] = f'cn:{m.strip()}'
+
+
 def _map_model(model: str | None) -> str | None:
     """「模型映射」查表：别名 → 真名；没命中就落到**兜底模型**（issue #173），
     两者都没有时原样返回。
@@ -1389,6 +1398,7 @@ async def _chat(request: Request, upstream_path: str):
 
     if mapped:
         body['model'] = mapped
+    pin_key_realm_model(body, key)
 
     # 服务端隐私策略：客户端不能开启上游会话保存。
     body['store'] = False
